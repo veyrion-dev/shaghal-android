@@ -1,0 +1,1462 @@
+import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:audio_session/audio_session.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart' show ThemeMode;
+import 'package:flutter/services.dart' show MethodChannel;
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:liquid_design/liquid_design.dart'
+    show LiquidGlassService, LiquidGlassStyle;
+import 'package:media_kit/media_kit.dart';
+import 'package:media_kit_video/media_kit_video.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+
+import '../models/media_item.dart';
+import '../services/importer.dart' as importer;
+import '../services/importer.dart' show ImportResult;
+import '../services/library_scanner.dart';
+import '../services/thumbnails.dart';
+
+// ───────────────────────── المكتبة ─────────────────────────
+
+final libraryProvider = AsyncNotifierProvider<LibraryNotifier, List<MediaItem>>(
+  LibraryNotifier.new,
+);
+
+class LibraryNotifier extends AsyncNotifier<List<MediaItem>> {
+  @override
+  Future<List<MediaItem>> build() => _scan();
+
+  Future<List<MediaItem>> _scan() async =>
+      compute(scanDirectory, await libraryRootPath());
+
+  Future<void> refresh() async {
+    state = const AsyncLoading();
+    state = await AsyncValue.guard(_scan);
+  }
+
+  Future<ImportResult> importFiles() async {
+    final r = await importer.importFiles(await libraryRootPath());
+    await refresh();
+    return r;
+  }
+
+  Future<ImportResult> importFolder() async {
+    final r = await importer.importFolder(await libraryRootPath());
+    await refresh();
+    return r;
+  }
+
+  /// يضيف ملفات جوّه فولدر معيّن (مسار نسبي من جذر المكتبة).
+  Future<ImportResult> importFilesInto(String relFolder) async {
+    final root = await libraryRootPath();
+    final r = await importer.importFiles(p.join(root, relFolder));
+    await refresh();
+    return r;
+  }
+
+  /// ينشئ فولدر جديد داخل المكتبة (أو داخل فولدر أب) ويحدّث القائمة.
+  Future<String?> createFolder(String rawName, {String parent = ''}) async {
+    final clean = rawName
+        .replaceAll(RegExp(r'[\\/:*?"<>|]+'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (clean.isEmpty) return null;
+    final root = await libraryRootPath();
+    final rel = parent.isEmpty ? clean : p.join(parent, clean);
+    await Directory(p.join(root, rel)).create(recursive: true);
+    await refresh();
+    return rel;
+  }
+
+  /// يحذف فولدر فارغ من الجهاز.
+  Future<bool> deleteEmptyFolder(String relFolder) async {
+    if (relFolder.isEmpty || isDownloadsFolder(relFolder)) return false;
+    final root = await libraryRootPath();
+    final dir = Directory(p.join(root, relFolder));
+    if (!await dir.exists()) return false;
+    try {
+      await dir.delete(recursive: false);
+      await ref.read(folderIconsProvider.notifier).removeFolder(relFolder);
+      await refresh();
+      return true;
+    } on FileSystemException {
+      return false;
+    }
+  }
+
+  /// يحذف ملف نهائياً من الجهاز ويحدّث الحالة والمفضلة والمشغّل فوراً.
+  Future<void> deleteItem(MediaItem item) async {
+    await ref.read(playerProvider).onFileDeleted(item.path);
+    await ref.read(favoritesProvider.notifier).removeKey(favKey(item));
+    final f = File(item.path);
+    if (await f.exists()) {
+      await f.delete();
+    }
+    final cur = state.value;
+    if (cur != null) {
+      state = AsyncData(cur.where((x) => x.path != item.path).toList());
+    } else {
+      await refresh();
+    }
+  }
+
+  /// ينقل ملف أو مجموعة ملفات إلى فولدر آخر ('' = المجلد الرئيسي).
+  Future<int> moveItems(List<MediaItem> items, String destRelFolder) async {
+    if (items.isEmpty) return 0;
+    final root = await libraryRootPath();
+    final destDir = destRelFolder.isEmpty ? root : p.join(root, destRelFolder);
+    await Directory(destDir).create(recursive: true);
+
+    var moved = 0;
+    final updatedByOldPath = <String, MediaItem>{};
+
+    for (final item in items) {
+      if (item.folder == destRelFolder) continue;
+      final src = File(item.path);
+      if (!await src.exists()) continue;
+
+      final newPath = _uniqueMovePath(destDir, p.basename(item.path));
+      try {
+        await src.rename(newPath);
+      } on FileSystemException {
+        await src.copy(newPath);
+        await src.delete();
+      }
+
+      final newItem = MediaItem(
+        path: newPath,
+        folder: destRelFolder,
+        modified: item.modified,
+        size: item.size,
+        isVideo: item.isVideo,
+      );
+      updatedByOldPath[item.path] = newItem;
+      await ref
+          .read(favoritesProvider.notifier)
+          .remapKey(favKey(item), favKey(newItem));
+      await ref.read(playerProvider).onFileMoved(item.path, newItem);
+      moved++;
+    }
+
+    if (moved > 0) {
+      final cur = state.value;
+      if (cur != null) {
+        state = AsyncData([for (final x in cur) updatedByOldPath[x.path] ?? x]);
+      } else {
+        await refresh();
+      }
+    }
+    return moved;
+  }
+
+  String _uniqueMovePath(String dir, String fileName) {
+    final base = p.basenameWithoutExtension(fileName);
+    final ext = p.extension(fileName);
+    var candidate = p.join(dir, fileName);
+    var n = 2;
+    while (File(candidate).existsSync()) {
+      candidate = p.join(dir, '$base ($n)$ext');
+      n++;
+    }
+    return candidate;
+  }
+}
+
+/// جذر المكتبة على أندرويد: فولدر Shaghal جوّه مجلد التطبيق الخارجي
+/// (Android/data/dev.ahmed.shaghal/files/Shaghal) — بيظهر في مدير
+/// الملفات من غير أي إذن تخزين، والمستخدم يقدر ينقل ملفاته بنفسه.
+/// لو التخزين الخارجي مش متاح بنرجع لمجلد مستندات التطبيق الداخلي.
+Future<String> libraryRootPath() async {
+  Directory? base;
+  try {
+    base = await getExternalStorageDirectory();
+  } catch (_) {}
+  base ??= await getApplicationDocumentsDirectory();
+  final root = p.join(base.path, 'Shaghal');
+  Directory(root).createSync(recursive: true);
+  final readme = File(p.join(root, 'README.txt'));
+  if (!readme.existsSync()) {
+    readme.writeAsStringSync(
+      'Put your music and videos here (folders are kept). '
+      'One folder per artist works best.\n'
+      'حط أغانيك وفيديوهاتك هنا (الفولدرات بتتحفظ). '
+      'فولدر لكل فنان هو الأحسن.\n',
+    );
+  }
+  return root;
+}
+
+/// يجمع كل الفولدرات الموجودة داخل جذر المكتبة (بما فيها الفولدرات الفاضية).
+Future<List<String>> listLibraryFolders() async {
+  final root = await libraryRootPath();
+  final out = <String>{};
+  final pending = <Directory>[Directory(root)];
+  while (pending.isNotEmpty) {
+    final dir = pending.removeLast();
+    List<FileSystemEntity> entries;
+    try {
+      entries = dir.listSync(followLinks: false);
+    } on FileSystemException {
+      continue;
+    }
+    for (final e in entries) {
+      if (e is! Directory) continue;
+      if (p.basename(e.path).startsWith('.')) continue;
+      final rel = p.relative(e.path, from: root);
+      if (rel != '.' && rel.isNotEmpty) out.add(rel);
+      pending.add(e);
+    }
+  }
+  return out.toList()..sort(naturalCompare);
+}
+
+// ───────────────────────── اللغة ─────────────────────────
+
+enum AppLang { ar, en }
+
+/// اختيار اللغة في الإعدادات: تلقائي (لغة الجهاز) / عربي / English.
+/// بيطبّق فوراً وبيتحفظ بين التشغيلات (قاعدة أحمد العامة).
+enum LangChoice { auto, ar, en }
+
+AppLang resolveLang(LangChoice choice, {String? deviceLanguageCode}) {
+  return switch (choice) {
+    LangChoice.ar => AppLang.ar,
+    LangChoice.en => AppLang.en,
+    LangChoice.auto =>
+      (deviceLanguageCode ?? Platform.localeName).toLowerCase().startsWith('ar')
+          ? AppLang.ar
+          : AppLang.en,
+  };
+}
+
+class LangChoiceNotifier extends Notifier<LangChoice> {
+  @override
+  LangChoice build() {
+    _load();
+    return LangChoice.auto;
+  }
+
+  Future<File> _file() async {
+    final d = await getApplicationSupportDirectory();
+    await d.create(recursive: true);
+    return File(p.join(d.path, 'lang.txt'));
+  }
+
+  Future<void> _load() async {
+    try {
+      final f = await _file();
+      if (await f.exists()) {
+        state = switch ((await f.readAsString()).trim()) {
+          'ar' => LangChoice.ar,
+          'en' => LangChoice.en,
+          _ => LangChoice.auto,
+        };
+      }
+    } catch (_) {}
+  }
+
+  Future<void> set(LangChoice choice) async {
+    state = choice;
+    try {
+      await (await _file()).writeAsString(choice.name);
+    } catch (_) {}
+  }
+}
+
+final langChoiceProvider = NotifierProvider<LangChoiceNotifier, LangChoice>(
+  LangChoiceNotifier.new,
+);
+
+/// اللغة الفعلية المعروضة (بعد حلّ «تلقائي» على لغة الجهاز).
+final langProvider = Provider<AppLang>(
+  (ref) => resolveLang(ref.watch(langChoiceProvider)),
+);
+
+/// ترجمة بسيطة: s.t('عربي', 'English').
+class S {
+  const S(this.lang);
+  final AppLang lang;
+  bool get ar => lang == AppLang.ar;
+  String t(String arabic, String english) => ar ? arabic : english;
+}
+
+final stringsProvider = Provider<S>((ref) => S(ref.watch(langProvider)));
+
+// ───────────────────────── المظهر ─────────────────────────
+
+/// ملف إعدادات صغير (نص واحد) في مجلد التطبيق.
+Future<File> _prefFile(String name) async {
+  final d = await getApplicationSupportDirectory();
+  await d.create(recursive: true);
+  return File(p.join(d.path, name));
+}
+
+class ThemeModeNotifier extends Notifier<ThemeMode> {
+  @override
+  ThemeMode build() {
+    _load();
+    return ThemeMode.dark;
+  }
+
+  Future<void> _load() async {
+    try {
+      final f = await _prefFile('theme.txt');
+      if (await f.exists()) {
+        state = switch ((await f.readAsString()).trim()) {
+          'light' => ThemeMode.light,
+          'system' => ThemeMode.system,
+          _ => ThemeMode.dark,
+        };
+      }
+    } catch (_) {}
+  }
+
+  Future<void> set(ThemeMode m) async {
+    state = m;
+    try {
+      await (await _prefFile('theme.txt')).writeAsString(m.name);
+    } catch (_) {}
+  }
+}
+
+final themeModeProvider = NotifierProvider<ThemeModeNotifier, ThemeMode>(
+  ThemeModeNotifier.new,
+);
+
+/// نمط الزجاج: شفاف (clear) أو عادي (regular). بيتحفظ ويتطبّق على كل الزجاج في التطبيق.
+class GlassStyleNotifier extends Notifier<LiquidGlassStyle> {
+  @override
+  LiquidGlassStyle build() {
+    _load();
+    return LiquidGlassStyle.clear;
+  }
+
+  Future<void> _load() async {
+    try {
+      final f = await _prefFile('glass.txt');
+      if (await f.exists()) {
+        final v = (await f.readAsString()).trim() == 'regular'
+            ? LiquidGlassStyle.regular
+            : LiquidGlassStyle.clear;
+        state = v;
+        LiquidGlassService.instance.setStyle(v);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> set(LiquidGlassStyle v) async {
+    state = v;
+    LiquidGlassService.instance.setStyle(v);
+    try {
+      await (await _prefFile('glass.txt')).writeAsString(v.name);
+    } catch (_) {}
+  }
+}
+
+final glassStyleProvider =
+    NotifierProvider<GlassStyleNotifier, LiquidGlassStyle>(
+      GlassStyleNotifier.new,
+    );
+
+// ───────────────────────── الفرز والفلترة ─────────────────────────
+
+const kDownloadsFolder = 'Downloads';
+
+bool isDownloadsFolder(String folder) {
+  final norm = folder.replaceAll('\\', '/');
+  return norm == kDownloadsFolder || norm.startsWith('$kDownloadsFolder/');
+}
+
+enum SortMode { folder, date, name }
+
+enum KindFilter { all, audio, video, download, converter, favorites, settings }
+
+class SortModeNotifier extends Notifier<SortMode> {
+  @override
+  SortMode build() => SortMode.folder;
+  void set(SortMode m) => state = m;
+}
+
+class KindFilterNotifier extends Notifier<KindFilter> {
+  @override
+  KindFilter build() => KindFilter.audio; // التابات: مزيكا / فيديو / مفضلة
+  void set(KindFilter k) => state = k;
+}
+
+final sortModeProvider = NotifierProvider<SortModeNotifier, SortMode>(
+  SortModeNotifier.new,
+);
+final kindFilterProvider = NotifierProvider<KindFilterNotifier, KindFilter>(
+  KindFilterNotifier.new,
+);
+
+const _months = [
+  'يناير',
+  'فبراير',
+  'مارس',
+  'أبريل',
+  'مايو',
+  'يونيو',
+  'يوليو',
+  'أغسطس',
+  'سبتمبر',
+  'أكتوبر',
+  'نوفمبر',
+  'ديسمبر',
+];
+
+const _monthsEn = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+];
+
+/// مقارنة طبيعية: "track 2" قبل "track 10".
+int naturalCompare(String a, String b) {
+  final re = RegExp(r'(\d+|\D+)');
+  final pa = re.allMatches(a.toLowerCase()).map((m) => m[0]!).toList();
+  final pb = re.allMatches(b.toLowerCase()).map((m) => m[0]!).toList();
+  for (var i = 0; i < pa.length && i < pb.length; i++) {
+    final nx = int.tryParse(pa[i]);
+    final ny = int.tryParse(pb[i]);
+    final c = (nx != null && ny != null)
+        ? nx.compareTo(ny)
+        : pa[i].compareTo(pb[i]);
+    if (c != 0) return c;
+  }
+  return pa.length.compareTo(pb.length);
+}
+
+final sectionsProvider = Provider<AsyncValue<List<MediaSection>>>((ref) {
+  final lib = ref.watch(libraryProvider);
+  final sort = ref.watch(sortModeProvider);
+  final kind = ref.watch(kindFilterProvider);
+  final s = ref.watch(stringsProvider);
+
+  return lib.whenData((all) {
+    final items = all.where((i) {
+      switch (kind) {
+        case KindFilter.all:
+        case KindFilter.download:
+        case KindFilter.converter:
+        case KindFilter.favorites:
+        case KindFilter.settings:
+          return true;
+        case KindFilter.audio:
+          return !i.isVideo;
+        case KindFilter.video:
+          return i.isVideo;
+      }
+    }).toList();
+
+    switch (sort) {
+      case SortMode.folder:
+        final byFolder = SplayTreeMap<String, List<MediaItem>>(
+          (a, b) => a.isEmpty
+              ? (b.isEmpty ? 0 : -1)
+              : (b.isEmpty ? 1 : naturalCompare(a, b)),
+        );
+        for (final i in items) {
+          byFolder.putIfAbsent(i.folder, () => []).add(i);
+        }
+        return [
+          for (final e in byFolder.entries)
+            MediaSection(
+              e.key.isEmpty
+                  ? s.t('المجلد الرئيسي', 'Main folder')
+                  : (e.key == kDownloadsFolder
+                        ? s.t('التحميلات', 'Downloads')
+                        : e.key),
+              e.value..sort((a, b) => naturalCompare(a.name, b.name)),
+            ),
+        ];
+      case SortMode.date:
+        items.sort((a, b) => b.modified.compareTo(a.modified));
+        final groups = LinkedHashMap<String, List<MediaItem>>();
+        for (final i in items) {
+          final m = (s.ar ? _months : _monthsEn)[i.modified.month - 1];
+          final key = '$m ${i.modified.year}';
+          groups.putIfAbsent(key, () => []).add(i);
+        }
+        return [for (final e in groups.entries) MediaSection(e.key, e.value)];
+      case SortMode.name:
+        items.sort((a, b) => naturalCompare(a.name, b.name));
+        return [
+          if (items.isNotEmpty)
+            MediaSection(s.t('كل الملفات', 'All files'), items),
+        ];
+    }
+  });
+});
+
+// ───────────────────────── المفضلة ─────────────────────────
+
+/// مفتاح ثابت للملف (الفولدر النسبي + اسم الملف) عشان المفضلة تفضل صح
+/// حتى لو مسار الـ Documents على الجهاز اتغيّر بعد تحديث التطبيق.
+String favKey(MediaItem i) =>
+    p.posix.join(i.folder.replaceAll('\\', '/'), p.basename(i.path));
+
+class FavoritesNotifier extends Notifier<Set<String>> {
+  @override
+  Set<String> build() {
+    _load();
+    return <String>{};
+  }
+
+  Future<File> _file() async {
+    final d = await getApplicationSupportDirectory();
+    await d.create(recursive: true);
+    return File(p.join(d.path, 'favorites.json'));
+  }
+
+  Future<void> _load() async {
+    try {
+      final f = await _file();
+      if (await f.exists()) {
+        final list = jsonDecode(await f.readAsString()) as List;
+        state = {...state, ...list.cast<String>()};
+      }
+    } catch (_) {}
+  }
+
+  Future<void> toggle(MediaItem item) async {
+    final k = favKey(item);
+    final next = {...state};
+    if (!next.remove(k)) next.add(k);
+    state = next;
+    try {
+      await (await _file()).writeAsString(jsonEncode(next.toList()));
+    } catch (_) {}
+  }
+
+  Future<void> removeKey(String key) async {
+    if (!state.contains(key)) return;
+    final next = {...state}..remove(key);
+    state = next;
+    try {
+      await (await _file()).writeAsString(jsonEncode(next.toList()));
+    } catch (_) {}
+  }
+
+  Future<void> remapKey(String oldKey, String newKey) async {
+    if (!state.contains(oldKey) || oldKey == newKey) return;
+    final next = {...state}
+      ..remove(oldKey)
+      ..add(newKey);
+    state = next;
+    try {
+      await (await _file()).writeAsString(jsonEncode(next.toList()));
+    } catch (_) {}
+  }
+}
+
+final favoritesProvider = NotifierProvider<FavoritesNotifier, Set<String>>(
+  FavoritesNotifier.new,
+);
+
+/// كل الملفات المفضّلة (اللي لسه موجودة في المكتبة).
+final favoriteItemsProvider = Provider<AsyncValue<List<MediaItem>>>((ref) {
+  final lib = ref.watch(libraryProvider);
+  final favs = ref.watch(favoritesProvider);
+  return lib.whenData(
+    (all) => all.where((i) => favs.contains(favKey(i))).toList(),
+  );
+});
+
+// ───────────────────────── المشغّل ─────────────────────────
+
+class PlayerController {
+  PlayerController() {
+    player = Player();
+    video = VideoController(player);
+    // بنحفظ مكان التشغيل عشان نكمّل منه بعد ما التطبيق يتقفل
+    player.stream.playlist.listen((_) => saveState());
+    player.stream.playing.listen((playing) {
+      saveState();
+      _ticker?.cancel();
+      if (playing) {
+        _ticker = Timer.periodic(
+          const Duration(seconds: 4),
+          (_) => saveState(),
+        );
+      }
+    });
+  }
+
+  Timer? _ticker;
+  String? _lastKey;
+  bool _restored = false;
+
+  /// مفتاح ثابت للأغنية: مسار التطبيق على iOS بيتغيّر مع كل تثبيت، فبنستخدم
+  /// الفولدر + اسم الملف بدل المسار الكامل.
+  String _key(MediaItem t) => p.join(t.folder, p.basename(t.path));
+
+  Future<void> saveState() async {
+    final cur = itemFor(player.state.playlist);
+    if (cur == null || queue.isEmpty) return;
+    final key = _key(cur);
+    // لو الأغنية اتغيّرت، الـ position القديم بتاع اللي قبلها
+    final pos = key == _lastKey ? player.state.position.inMilliseconds : 0;
+    _lastKey = key;
+    try {
+      final f = await _prefFile('last_play.json');
+      await f.writeAsString(
+        jsonEncode({
+          'queue': [for (final t in queue) _key(t)],
+          'current': key,
+          'pos': pos,
+        }),
+      );
+    } catch (_) {}
+  }
+
+  /// بيرجّع آخر أغنية كانت شغّالة (واقفة، من غير تشغيل تلقائي) عند فتح التطبيق.
+  Future<void> restore(List<MediaItem> all) async {
+    if (_restored) return;
+    _restored = true;
+    if (player.state.playlist.medias.isNotEmpty) return;
+    try {
+      final f = await _prefFile('last_play.json');
+      if (!await f.exists()) return;
+      final m = jsonDecode(await f.readAsString()) as Map<String, dynamic>;
+      final byKey = {for (final t in all) _key(t): t};
+      final items = <MediaItem>[
+        for (final k in (m['queue'] as List))
+          if (byKey[k] != null) byKey[k]!,
+      ];
+      final current = m['current'] as String?;
+      final idx = items.indexWhere((t) => _key(t) == current);
+      if (idx < 0) return;
+      final pos = Duration(milliseconds: (m['pos'] as num?)?.toInt() ?? 0);
+
+      queue = items;
+      _lastKey = current;
+      await player.open(
+        Playlist([for (final i in items) Media(i.path)], index: idx),
+        play: false,
+      );
+      if (pos <= Duration.zero) return;
+      if (player.state.duration == Duration.zero) {
+        await player.stream.duration
+            .firstWhere((d) => d > Duration.zero)
+            .timeout(const Duration(seconds: 6));
+      }
+      // لو المستخدم شغّل حاجة تانية في الأثناء منكمّلش
+      final now = itemFor(player.state.playlist);
+      if (now != null && _key(now) == current) await player.seek(pos);
+    } catch (_) {}
+  }
+
+  late final Player player;
+  late final VideoController video;
+  List<MediaItem> queue = const [];
+
+  static bool _notificationAsked = false;
+
+  Future<void> playQueue(List<MediaItem> items, int index) async {
+    queue = items;
+    if (!_notificationAsked) {
+      _notificationAsked = true;
+      // إذن إشعار التشغيل بيُطلب عند أول تشغيل (مش عند فتح التطبيق).
+      try {
+        await const MethodChannel('dev.ahmed.shaghal/native')
+            .invokeMethod('requestNotifications');
+      } catch (_) {}
+    }
+    await _activateSession();
+    await player.open(
+      Playlist([for (final i in items) Media(i.path)], index: index),
+    );
+  }
+
+  /// يوقف التشغيل تماماً ويمسح التراك الحالي ليختفي شريط التشغيل المصغّر.
+  Future<void> stopAndClear() async {
+    _ticker?.cancel();
+    queue = const [];
+    _lastKey = null;
+    await player.stop();
+    if (Platform.isIOS || Platform.isAndroid || Platform.isMacOS) {
+      try {
+        await (await AudioSession.instance).setActive(false);
+      } catch (_) {}
+    }
+    try {
+      final f = await _prefFile('last_play.json');
+      if (await f.exists()) await f.delete();
+    } catch (_) {}
+  }
+
+  Future<void> onFileDeleted(String path) async {
+    final cur = itemFor(player.state.playlist);
+    if (cur?.path == path) {
+      queue = const [];
+      _lastKey = null;
+      await player.stop();
+      try {
+        final f = await _prefFile('last_play.json');
+        if (await f.exists()) await f.delete();
+      } catch (_) {}
+      return;
+    }
+    if (queue.any((t) => t.path == path)) {
+      queue = queue.where((t) => t.path != path).toList();
+      await saveState();
+    }
+  }
+
+  Future<void> onFileMoved(String oldPath, MediaItem updated) async {
+    if (!queue.any((t) => t.path == oldPath)) return;
+    final wasCurrent = itemFor(player.state.playlist)?.path == oldPath;
+    final pos = player.state.position;
+    final wasPlaying = player.state.playing;
+    queue = [
+      for (final t in queue)
+        if (t.path == oldPath) updated else t,
+    ];
+    if (wasCurrent) {
+      final idx = queue.indexWhere((t) => t.path == updated.path);
+      if (idx >= 0) {
+        await player.open(
+          Playlist([for (final i in queue) Media(i.path)], index: idx),
+          play: wasPlaying,
+        );
+        if (pos > Duration.zero) {
+          try {
+            if (player.state.duration == Duration.zero) {
+              await player.stream.duration
+                  .firstWhere((d) => d > Duration.zero)
+                  .timeout(const Duration(seconds: 4));
+            }
+            await player.seek(pos);
+          } catch (_) {}
+        }
+      }
+    }
+    await saveState();
+  }
+
+  /// العنصر الحالي من الـ playlist. بنطابق بالمسار (مش بالرقم) عشان الـ shuffle
+  /// بيغيّر ترتيب الـ playlist عن ترتيب القايمة الأصلية.
+  MediaItem? itemFor(Playlist pl) {
+    if (queue.isEmpty) return null;
+    final i = pl.index;
+    if (i < 0 || i >= pl.medias.length) return null;
+    final uri = pl.medias[i].uri;
+    for (final t in queue) {
+      if (t.path == uri) return t;
+    }
+    final decoded = Uri.decodeFull(uri);
+    for (final t in queue) {
+      if (t.path == decoded || Uri.file(t.path).toString() == uri) return t;
+    }
+    return i < queue.length ? queue[i] : null;
+  }
+
+  Future<void> _activateSession() async {
+    if (!(Platform.isIOS || Platform.isAndroid || Platform.isMacOS)) return;
+    try {
+      await (await AudioSession.instance).setActive(true);
+    } catch (_) {}
+  }
+
+  Future<void> dispose() {
+    _ticker?.cancel();
+    return player.dispose();
+  }
+}
+
+final playerProvider = Provider<PlayerController>((ref) {
+  final c = PlayerController();
+  ref.onDispose(c.dispose);
+  return c;
+});
+
+// الـ streams بتاعة media_kit مش بتعيد آخر قيمة، فبنبدأ كل provider بالحالة الحالية
+// (وإلا الوقت والمدة بيفضلوا 00:00 لو الصفحة اتفتحت بعد ما القيمة اتبعتت).
+final currentItemProvider = StreamProvider<MediaItem?>((ref) async* {
+  final c = ref.watch(playerProvider);
+  yield c.itemFor(c.player.state.playlist);
+  yield* c.player.stream.playlist.map(c.itemFor);
+});
+
+final shuffleProvider = StreamProvider<bool>((ref) async* {
+  final pl = ref.watch(playerProvider).player;
+  yield pl.state.shuffle;
+  yield* pl.stream.shuffle;
+});
+
+final playingProvider = StreamProvider<bool>((ref) async* {
+  final pl = ref.watch(playerProvider).player;
+  yield pl.state.playing;
+  yield* pl.stream.playing;
+});
+
+final positionProvider = StreamProvider<Duration>((ref) async* {
+  final pl = ref.watch(playerProvider).player;
+  yield pl.state.position;
+  yield* pl.stream.position;
+});
+
+final durationProvider = StreamProvider<Duration>((ref) async* {
+  final pl = ref.watch(playerProvider).player;
+  yield pl.state.duration;
+  yield* pl.stream.duration;
+});
+
+/// true وقت ما المستخدم بيسكرول (الخلفية بتوقف حركتها عشان السكرول يفضل ناعم).
+class ScrollingNotifier extends Notifier<bool> {
+  @override
+  bool build() => false;
+  void set(bool v) {
+    if (state != v) state = v;
+  }
+}
+
+final scrollingProvider = NotifierProvider<ScrollingNotifier, bool>(
+  ScrollingNotifier.new,
+);
+
+/// مسار الصورة المصغّرة لملف (أو null). بتتولّد مرة واحدة وبتتخزّن.
+final thumbProvider = FutureProvider.family<String?, String>(
+  (ref, path) => Thumbnails.get(path),
+);
+
+// ───────────────────────── التحميل والمشاركة ─────────────────────────
+
+/// رابط جاي من Share Sheet أو Deep Link (shaghal://download?url=...).
+class IncomingShareUrlNotifier extends Notifier<String?> {
+  @override
+  String? build() => null;
+  void set(String? url) => state = url;
+  void clear() => state = null;
+}
+
+final incomingShareUrlProvider =
+    NotifierProvider<IncomingShareUrlNotifier, String?>(
+      IncomingShareUrlNotifier.new,
+    );
+
+/// كل الفولدرات الموجودة داخل المكتبة (بما فيها الفولدرات الفاضية).
+final libraryFoldersProvider = FutureProvider<List<String>>((ref) async {
+  ref.watch(libraryProvider);
+  return listLibraryFolders();
+});
+
+List<String> _foldersForKind(Ref ref, {required bool wantVideo}) {
+  final all = ref.watch(libraryProvider).value ?? const <MediaItem>[];
+  final diskFolders =
+      ref.watch(libraryFoldersProvider).value ?? const <String>[];
+  final nonEmptyFolders = <String>{};
+  final matchingFolders = <String>{};
+
+  for (final i in all) {
+    if (i.folder.isEmpty || isDownloadsFolder(i.folder)) continue;
+    nonEmptyFolders.add(i.folder);
+    if (i.isVideo == wantVideo) {
+      matchingFolders.add(i.folder);
+    }
+  }
+
+  for (final f in diskFolders) {
+    if (f.isEmpty || isDownloadsFolder(f)) continue;
+    final hasAnyMedia = nonEmptyFolders.any(
+      (nf) => nf == f || nf.startsWith('$f/') || nf.startsWith('$f\\'),
+    );
+    if (!hasAnyMedia) {
+      matchingFolders.add(f);
+    }
+  }
+
+  return matchingFolders.toList()..sort(naturalCompare);
+}
+
+/// فولدرات الصوت المتاحة في المكتبة (باستثناء Downloads، مع الفولدرات الفاضية).
+final audioFoldersProvider = Provider<List<String>>(
+  (ref) => _foldersForKind(ref, wantVideo: false),
+);
+
+/// فولدرات الفيديو المتاحة في المكتبة (باستثناء Downloads، مع الفولدرات الفاضية).
+final videoFoldersProvider = Provider<List<String>>(
+  (ref) => _foldersForKind(ref, wantVideo: true),
+);
+
+/// رابط سيرفر استخراج خارجي اختياري (Cobalt / yt-dlp API) لو المستخدم أضافه في الإعدادات.
+class CustomApiUrlNotifier extends Notifier<String> {
+  @override
+  String build() {
+    _load();
+    return '';
+  }
+
+  Future<void> _load() async {
+    try {
+      final f = await _prefFile('extractor_api.txt');
+      if (await f.exists()) {
+        state = (await f.readAsString()).trim();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> set(String url) async {
+    final clean = url.trim();
+    state = clean;
+    try {
+      await (await _prefFile('extractor_api.txt')).writeAsString(clean);
+    } catch (_) {}
+  }
+}
+
+final customApiUrlProvider = NotifierProvider<CustomApiUrlNotifier, String>(
+  CustomApiUrlNotifier.new,
+);
+
+// ───────────────────────── أيقونات وصور الفولدرات ─────────────────────────
+
+/// شكل الفولدر المخصّص: إما أيقونة + لون من المجموعة المدمجة أو صورة مخصّصة.
+class FolderIconStyle {
+  const FolderIconStyle({this.iconId, this.colorHex, this.imageFileName});
+
+  final String? iconId;
+  final int? colorHex;
+  final String? imageFileName;
+
+  bool get isEmpty =>
+      iconId == null && colorHex == null && imageFileName == null;
+
+  factory FolderIconStyle.fromJson(Map<String, dynamic> m) => FolderIconStyle(
+    iconId: m['icon'] as String?,
+    colorHex: (m['color'] as num?)?.toInt(),
+    imageFileName: m['image'] as String?,
+  );
+
+  Map<String, dynamic> toJson() => {
+    if (iconId != null) 'icon': iconId,
+    if (colorHex != null) 'color': colorHex,
+    if (imageFileName != null) 'image': imageFileName,
+  };
+}
+
+class FolderIconsState {
+  const FolderIconsState({this.styles = const {}, this.imagesDir = ''});
+
+  final Map<String, FolderIconStyle> styles;
+  final String imagesDir;
+
+  String _norm(String relFolder) => relFolder.replaceAll('\\', '/').trim();
+
+  FolderIconStyle? styleFor(String relFolder) => styles[_norm(relFolder)];
+
+  String? imagePathFor(String relFolder) {
+    final name = styleFor(relFolder)?.imageFileName;
+    if (name == null || name.isEmpty || imagesDir.isEmpty) return null;
+    final full = p.join(imagesDir, name);
+    return File(full).existsSync() ? full : null;
+  }
+}
+
+class FolderIconsNotifier extends Notifier<FolderIconsState> {
+  @override
+  FolderIconsState build() {
+    _load();
+    return const FolderIconsState();
+  }
+
+  String _norm(String relFolder) => relFolder.replaceAll('\\', '/').trim();
+
+  Future<Directory> _imagesDir() async {
+    final d = await getApplicationSupportDirectory();
+    final dir = Directory(p.join(d.path, 'folder_icons'));
+    await dir.create(recursive: true);
+    return dir;
+  }
+
+  Future<void> _load() async {
+    try {
+      final dir = await _imagesDir();
+      final f = await _prefFile('folder_icons.json');
+      var styles = <String, FolderIconStyle>{};
+      if (await f.exists()) {
+        final decoded = jsonDecode(await f.readAsString());
+        if (decoded is Map<String, dynamic>) {
+          styles = {
+            for (final e in decoded.entries)
+              if (e.value is Map<String, dynamic>)
+                _norm(e.key): FolderIconStyle.fromJson(
+                  e.value as Map<String, dynamic>,
+                ),
+          };
+        }
+      }
+      state = FolderIconsState(styles: styles, imagesDir: dir.path);
+    } catch (_) {}
+  }
+
+  Future<void> _save(Map<String, FolderIconStyle> styles) async {
+    try {
+      final f = await _prefFile('folder_icons.json');
+      await f.writeAsString(
+        jsonEncode({for (final e in styles.entries) e.key: e.value.toJson()}),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _deleteImageFile(String? fileName, String imagesDir) async {
+    if (fileName == null || fileName.isEmpty || imagesDir.isEmpty) return;
+    try {
+      final f = File(p.join(imagesDir, fileName));
+      if (await f.exists()) await f.delete();
+    } catch (_) {}
+  }
+
+  Future<void> setPreset(
+    String relFolder, {
+    String? iconId,
+    int? colorHex,
+  }) async {
+    final key = _norm(relFolder);
+    if (key.isEmpty) return;
+    final dir = state.imagesDir.isEmpty
+        ? (await _imagesDir()).path
+        : state.imagesDir;
+    final prev = state.styles[key];
+    await _deleteImageFile(prev?.imageFileName, dir);
+
+    final nextStyle = FolderIconStyle(iconId: iconId, colorHex: colorHex);
+    final nextMap = {...state.styles};
+    if (nextStyle.isEmpty) {
+      nextMap.remove(key);
+    } else {
+      nextMap[key] = nextStyle;
+    }
+    state = FolderIconsState(styles: nextMap, imagesDir: dir);
+    await _save(nextMap);
+  }
+
+  Future<bool> setImage(String relFolder, String sourcePath) async {
+    final key = _norm(relFolder);
+    if (key.isEmpty) return false;
+    final src = File(sourcePath);
+    if (!await src.exists()) return false;
+    final dir = await _imagesDir();
+    final ext = p.extension(sourcePath).isEmpty
+        ? '.jpg'
+        : p.extension(sourcePath);
+    final fileName = 'folder_${DateTime.now().microsecondsSinceEpoch}$ext';
+    await src.copy(p.join(dir.path, fileName));
+
+    final prev = state.styles[key];
+    await _deleteImageFile(prev?.imageFileName, dir.path);
+
+    final nextMap = {
+      ...state.styles,
+      key: FolderIconStyle(imageFileName: fileName),
+    };
+    state = FolderIconsState(styles: nextMap, imagesDir: dir.path);
+    await _save(nextMap);
+    return true;
+  }
+
+  /// صورة الفولدر من رابط أونلاين: بتتحمّل جوّه التطبيق (من غير ما تتحفظ في الصور).
+  Future<void> setImageFromUrl(String relFolder, String url) async {
+    final key = _norm(relFolder);
+    if (key.isEmpty) throw const FormatException('bad_folder');
+    final dir = await _imagesDir();
+    final fileName = await downloadImageFromUrl(
+      url,
+      dir.path,
+      prefix: 'folder',
+    );
+
+    final prev = state.styles[key];
+    await _deleteImageFile(prev?.imageFileName, dir.path);
+
+    final nextMap = {
+      ...state.styles,
+      key: FolderIconStyle(imageFileName: fileName),
+    };
+    state = FolderIconsState(styles: nextMap, imagesDir: dir.path);
+    await _save(nextMap);
+  }
+
+  Future<void> removeFolder(String relFolder) async {
+    final key = _norm(relFolder);
+    final prev = state.styles[key];
+    if (prev == null) return;
+    await _deleteImageFile(prev.imageFileName, state.imagesDir);
+    final nextMap = {...state.styles}..remove(key);
+    state = FolderIconsState(styles: nextMap, imagesDir: state.imagesDir);
+    await _save(nextMap);
+  }
+}
+
+final folderIconsProvider =
+    NotifierProvider<FolderIconsNotifier, FolderIconsState>(
+      FolderIconsNotifier.new,
+    );
+
+// ───────────────────────── تحميل صورة من رابط ─────────────────────────
+
+/// بيحمّل صورة من رابط (http/https) جوّه التطبيق ويحفظها في [destDir].
+/// بيرجّع اسم الملف اللي اتحفظ، أو بيرمي [Exception] برسالة واضحة.
+Future<String> downloadImageFromUrl(
+  String rawUrl,
+  String destDir, {
+  String prefix = 'img',
+}) async {
+  final uri = Uri.tryParse(rawUrl.trim());
+  if (uri == null ||
+      !(uri.scheme == 'http' || uri.scheme == 'https') ||
+      uri.host.isEmpty) {
+    throw const FormatException('bad_url');
+  }
+  const maxBytes = 25 * 1024 * 1024;
+  final client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 15)
+    ..userAgent =
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
+  try {
+    final req = await client.getUrl(uri);
+    req.followRedirects = true;
+    req.maxRedirects = 8;
+    req.headers.set(HttpHeaders.acceptHeader, 'image/*,*/*;q=0.8');
+    final res = await req.close().timeout(const Duration(seconds: 30));
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw HttpException('HTTP ${res.statusCode}');
+    }
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in res.timeout(const Duration(seconds: 30))) {
+      builder.add(chunk);
+      if (builder.length > maxBytes) throw const HttpException('too_large');
+    }
+    final bytes = builder.takeBytes();
+    final ext = _imageExt(bytes);
+    if (ext == null) throw const FormatException('not_image');
+    await Directory(destDir).create(recursive: true);
+    final name = '${prefix}_${DateTime.now().microsecondsSinceEpoch}$ext';
+    await File(p.join(destDir, name)).writeAsBytes(bytes, flush: true);
+    return name;
+  } finally {
+    client.close(force: true);
+  }
+}
+
+/// بيتعرّف على نوع الصورة من أول بايتات الملف (مش من الرابط، لأن روابط كتير مالهاش امتداد).
+String? _imageExt(Uint8List b) {
+  bool at(int i, List<int> sig) {
+    if (b.length < i + sig.length) return false;
+    for (var k = 0; k < sig.length; k++) {
+      if (b[i + k] != sig[k]) return false;
+    }
+    return true;
+  }
+
+  if (at(0, [0xFF, 0xD8, 0xFF])) return '.jpg';
+  if (at(0, [0x89, 0x50, 0x4E, 0x47])) return '.png';
+  if (at(0, [0x47, 0x49, 0x46, 0x38])) return '.gif';
+  if (at(0, [0x52, 0x49, 0x46, 0x46]) && at(8, [0x57, 0x45, 0x42, 0x50])) {
+    return '.webp';
+  }
+  if (at(0, [0x42, 0x4D])) return '.bmp';
+  if (at(4, [0x66, 0x74, 0x79, 0x70])) {
+    // ftyp: HEIC/HEIF/AVIF
+    final brand = String.fromCharCodes(b.sublist(8, 12));
+    if (brand.startsWith('avi')) return '.avif';
+    return '.heic';
+  }
+  return null;
+}
+
+// ───────────────────────── الترتيب اليدوي ─────────────────────────
+
+/// ترتيب يدوي لكل فولدر: ترتيب الفولدرات الفرعية وترتيب الملفات اللي جوّاه.
+/// المفتاح = مسار الفولدر النسبي ('' = الجذر)، والقيمة = أسماء (فولدرات أو ملفات).
+/// أي حاجة مش موجودة في الترتيب (جديدة) بتتحط في الآخر بالترتيب الأبجدي.
+class ManualOrderState {
+  const ManualOrderState({this.folders = const {}, this.files = const {}});
+
+  final Map<String, List<String>> folders;
+  final Map<String, List<String>> files;
+
+  static String norm(String rel) => rel.replaceAll('\\', '/').trim();
+
+  /// بيرتّب [items] حسب الترتيب المحفوظ، والباقي أبجدياً في الآخر.
+  List<T> _apply<T>(
+    List<String>? order,
+    List<T> items,
+    String Function(T) nameOf,
+  ) {
+    final sorted = [...items]
+      ..sort((a, b) => naturalCompare(nameOf(a), nameOf(b)));
+    if (order == null || order.isEmpty) return sorted;
+    final rank = {for (var i = 0; i < order.length; i++) order[i]: i};
+    final ranked = <T>[];
+    final rest = <T>[];
+    for (final x in sorted) {
+      (rank.containsKey(nameOf(x)) ? ranked : rest).add(x);
+    }
+    ranked.sort((a, b) => rank[nameOf(a)]!.compareTo(rank[nameOf(b)]!));
+    return [...ranked, ...rest];
+  }
+
+  List<T> sortFolders<T>(
+    String parent,
+    List<T> items,
+    String Function(T) name,
+  ) => _apply(folders[norm(parent)], items, name);
+
+  List<T> sortFiles<T>(String folder, List<T> items, String Function(T) name) =>
+      _apply(files[norm(folder)], items, name);
+
+  bool hasOrder(String folder) =>
+      (folders[norm(folder)]?.isNotEmpty ?? false) ||
+      (files[norm(folder)]?.isNotEmpty ?? false);
+}
+
+class ManualOrderNotifier extends Notifier<ManualOrderState> {
+  @override
+  ManualOrderState build() {
+    _load();
+    return const ManualOrderState();
+  }
+
+  static Map<String, List<String>> _readMap(Object? m) => {
+    if (m is Map)
+      for (final e in m.entries)
+        if (e.value is List)
+          ManualOrderState.norm('${e.key}'): (e.value as List)
+              .map((x) => '$x')
+              .toList(),
+  };
+
+  Future<void> _load() async {
+    try {
+      final f = await _prefFile('manual_order.json');
+      if (!await f.exists()) return;
+      final m = jsonDecode(await f.readAsString());
+      if (m is! Map) return;
+      state = ManualOrderState(
+        folders: _readMap(m['folders']),
+        files: _readMap(m['files']),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _save() async {
+    try {
+      await (await _prefFile('manual_order.json')).writeAsString(
+        jsonEncode({'folders': state.folders, 'files': state.files}),
+      );
+    } catch (_) {}
+  }
+
+  /// [visible] = الأسماء بالترتيب الجديد. الأسماء القديمة اللي مش ظاهرة دلوقتي
+  /// (مثلاً فيديوهات وإنت في تاب المزيكا) بتفضل محفوظة بعدهم.
+  List<String> _merge(List<String>? old, List<String> visible) {
+    final seen = visible.toSet();
+    return [
+      ...visible,
+      for (final x in old ?? const <String>[])
+        if (!seen.contains(x)) x,
+    ];
+  }
+
+  Future<void> setOrder(
+    String folder, {
+    List<String>? folderNames,
+    List<String>? fileNames,
+  }) async {
+    final key = ManualOrderState.norm(folder);
+    final nf = {...state.folders};
+    final nfi = {...state.files};
+    if (folderNames != null) nf[key] = _merge(nf[key], folderNames);
+    if (fileNames != null) nfi[key] = _merge(nfi[key], fileNames);
+    state = ManualOrderState(folders: nf, files: nfi);
+    await _save();
+  }
+
+  /// يرجّع الفولدر للترتيب الأبجدي.
+  Future<void> reset(String folder) async {
+    final key = ManualOrderState.norm(folder);
+    final nf = {...state.folders}..remove(key);
+    final nfi = {...state.files}..remove(key);
+    state = ManualOrderState(folders: nf, files: nfi);
+    await _save();
+  }
+}
+
+final manualOrderProvider =
+    NotifierProvider<ManualOrderNotifier, ManualOrderState>(
+      ManualOrderNotifier.new,
+    );
+
+// ───────────────────────── خلفية التطبيق ─────────────────────────
+
+/// الخلفية: preset جاهز (id) أو wallpaper (صورة محفوظة جوّه التطبيق).
+class AppBackground {
+  const AppBackground({
+    this.preset = 'default',
+    this.wallpaper,
+    this.dim = 0.35,
+    this.blur = 0,
+    this.wallpapersDir = '',
+  });
+
+  final String preset;
+
+  /// اسم ملف الـ wallpaper جوّه [wallpapersDir] (null = بنستخدم الـ preset).
+  final String? wallpaper;
+
+  /// تعتيم فوق الـ wallpaper (0 = من غير، 0.8 = غامق جداً) عشان الكلام يتقري.
+  final double dim;
+
+  /// طمس الـ wallpaper (0 = من غير).
+  final double blur;
+  final String wallpapersDir;
+
+  String? get wallpaperPath {
+    if (wallpaper == null || wallpapersDir.isEmpty) return null;
+    final full = p.join(wallpapersDir, wallpaper!);
+    return File(full).existsSync() ? full : null;
+  }
+
+  AppBackground copyWith({
+    String? preset,
+    String? wallpaper,
+    bool clearWallpaper = false,
+    double? dim,
+    double? blur,
+    String? wallpapersDir,
+  }) => AppBackground(
+    preset: preset ?? this.preset,
+    wallpaper: clearWallpaper ? null : (wallpaper ?? this.wallpaper),
+    dim: dim ?? this.dim,
+    blur: blur ?? this.blur,
+    wallpapersDir: wallpapersDir ?? this.wallpapersDir,
+  );
+}
+
+class AppBackgroundNotifier extends Notifier<AppBackground> {
+  @override
+  AppBackground build() {
+    _load();
+    return const AppBackground();
+  }
+
+  Future<Directory> _dir() async {
+    final d = await getApplicationSupportDirectory();
+    final dir = Directory(p.join(d.path, 'wallpapers'));
+    await dir.create(recursive: true);
+    return dir;
+  }
+
+  Future<void> _load() async {
+    try {
+      final dir = await _dir();
+      var next = state.copyWith(wallpapersDir: dir.path);
+      final f = await _prefFile('background.json');
+      if (await f.exists()) {
+        final m = jsonDecode(await f.readAsString());
+        if (m is Map) {
+          next = AppBackground(
+            preset: (m['preset'] as String?) ?? 'default',
+            wallpaper: m['wallpaper'] as String?,
+            dim: ((m['dim'] as num?) ?? 0.35).toDouble(),
+            blur: ((m['blur'] as num?) ?? 0).toDouble(),
+            wallpapersDir: dir.path,
+          );
+        }
+      }
+      state = next;
+    } catch (_) {}
+  }
+
+  Future<void> _save() async {
+    try {
+      await (await _prefFile('background.json')).writeAsString(
+        jsonEncode({
+          'preset': state.preset,
+          if (state.wallpaper != null) 'wallpaper': state.wallpaper,
+          'dim': state.dim,
+          'blur': state.blur,
+        }),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _deleteOldWallpaper() async {
+    final old = state.wallpaperPath;
+    if (old == null) return;
+    try {
+      await File(old).delete();
+    } catch (_) {}
+  }
+
+  /// يختار preset ويشيل الـ wallpaper.
+  Future<void> setPreset(String id) async {
+    await _deleteOldWallpaper();
+    state = state.copyWith(preset: id, clearWallpaper: true);
+    await _save();
+  }
+
+  /// wallpaper من ملف على الجهاز (Photos / Files): بننسخه جوّه التطبيق.
+  Future<bool> setWallpaperFile(String sourcePath) async {
+    final src = File(sourcePath);
+    if (!await src.exists()) return false;
+    final dir = await _dir();
+    final ext = p.extension(sourcePath).isEmpty
+        ? '.jpg'
+        : p.extension(sourcePath);
+    final name = 'wall_${DateTime.now().microsecondsSinceEpoch}$ext';
+    await src.copy(p.join(dir.path, name));
+    await _deleteOldWallpaper();
+    state = state.copyWith(wallpaper: name, wallpapersDir: dir.path);
+    await _save();
+    return true;
+  }
+
+  /// wallpaper من رابط: بيتحمّل جوّه التطبيق.
+  Future<void> setWallpaperUrl(String url) async {
+    final dir = await _dir();
+    final name = await downloadImageFromUrl(url, dir.path, prefix: 'wall');
+    await _deleteOldWallpaper();
+    state = state.copyWith(wallpaper: name, wallpapersDir: dir.path);
+    await _save();
+  }
+
+  Future<void> removeWallpaper() async {
+    await _deleteOldWallpaper();
+    state = state.copyWith(clearWallpaper: true);
+    await _save();
+  }
+
+  /// بيتغيّر وانت بتسحب الـ slider؛ [persist] = true لما تسيبه.
+  Future<void> setDim(double v, {bool persist = true}) async {
+    state = state.copyWith(dim: v.clamp(0.0, 0.85));
+    if (persist) await _save();
+  }
+
+  Future<void> setBlur(double v, {bool persist = true}) async {
+    state = state.copyWith(blur: v.clamp(0.0, 30.0));
+    if (persist) await _save();
+  }
+}
+
+final appBackgroundProvider =
+    NotifierProvider<AppBackgroundNotifier, AppBackground>(
+      AppBackgroundNotifier.new,
+    );

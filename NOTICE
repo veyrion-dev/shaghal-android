@@ -1,0 +1,9 @@
+Shaghal
+Copyright 2026 Youssef Alkhodary
+
+Android port: this repository is an Android port of Shaghal
+(github.com/UserJoo9/Shaghal) by Youssef Alkhodary, kept under the
+same Apache License 2.0 with the original copyright above. The
+bundled liquid_design package is MIT (see packages/liquid_design/
+LICENSE). Playback uses media_kit/libmpv; conversion uses FFmpeg via
+ffmpeg_kit_flutter_new (LGPL/GPL texts in LICENSES/).

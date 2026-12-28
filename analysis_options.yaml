@@ -1,0 +1,16 @@
+analyzer:
+  errors:
+    # Flutter 3.50 deprecates package:flutter/material.dart in favour
+    # of material_ui; Shaghal stays on material.dart like Ahmed's other
+    # apps until that migration is decided for all of them together.
+    deprecated_member_use: ignore
+  exclude:
+    - build/**
+    - android/**
+    - build-evidence/**
+include: package:flutter_lints/flutter.yaml
+
+linter:
+  rules:
+    prefer_single_quotes: true
+    require_trailing_commas: false
