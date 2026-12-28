@@ -38,12 +38,19 @@ Future<void> _loadFonts() async {
   ]);
 }
 
-MediaItem _item(String folder, String name, {bool video = false}) => MediaItem(
+MediaItem _item(
+  String folder,
+  String name, {
+  bool video = false,
+  int? durationMs,
+  int sizeMb = 8,
+}) => MediaItem(
   path: '/demo/$folder/$name',
   folder: folder,
   modified: DateTime(2026, 12, 20),
-  size: 8 * 1024 * 1024,
+  size: sizeMb * 1024 * 1024,
   isVideo: video,
+  durationMs: durationMs,
 );
 
 final _demoItems = <MediaItem>[
@@ -53,8 +60,41 @@ final _demoItems = <MediaItem>[
   _item('Fairuz', 'Nassam Alayna El Hawa.opus'),
   _item('Fairuz', 'Saalouni El Nas.flac'),
   _item('Mohamed Mounir', 'Shababek.opus'),
-  _item('Films', 'The Message.mkv', video: true),
-  _item('Films', 'Interstellar.webm', video: true),
+  _item(
+    'Films',
+    'The Message.mkv',
+    video: true,
+    durationMs: 10740000,
+    sizeMb: 1400,
+  ),
+  _item(
+    'Films',
+    'Interstellar.webm',
+    video: true,
+    durationMs: 10140000,
+    sizeMb: 1800,
+  ),
+  _item(
+    'DCIM/Camera',
+    'VID_20261228.mp4',
+    video: true,
+    durationMs: 45000,
+    sizeMb: 24,
+  ),
+  _item(
+    'Download',
+    'clip قصير.mp4',
+    video: true,
+    durationMs: 125000,
+    sizeMb: 38,
+  ),
+  _item(
+    'Movies',
+    'episode 1.mkv',
+    video: true,
+    durationMs: 1420000,
+    sizeMb: 350,
+  ),
 ];
 
 class _FakeLibrary extends LibraryNotifier {
@@ -67,6 +107,20 @@ class _FixedLang extends LangChoiceNotifier {
   final LangChoice choice;
   @override
   LangChoice build() => choice;
+}
+
+class _FixedViewMode extends LibraryViewModeNotifier {
+  _FixedViewMode(this.mode);
+  final LibraryViewMode mode;
+  @override
+  LibraryViewMode build() => mode;
+}
+
+class _FixedPermission extends MediaPermissionNotifier {
+  _FixedPermission(this.status);
+  final MediaPermissionStatus status;
+  @override
+  MediaPermissionStatus build() => status;
 }
 
 class _FixedKind extends KindFilterNotifier {
@@ -97,6 +151,10 @@ class _FakeController implements PlayerController {
   @override
   List<MediaItem> get queue => _demoItems;
   @override
+  List<MediaItem> get queueEntries => _demoItems;
+  @override
+  int get currentQueueIndex => 0;
+  @override
   dynamic noSuchMethod(Invocation invocation) => null;
 }
 
@@ -105,6 +163,11 @@ Widget _app({
   KindFilter kind = KindFilter.audio,
   Widget home = const LibraryPage(),
   MediaItem? current,
+  MediaPermissionStatus permission = const MediaPermissionStatus(
+    audio: true,
+    video: true,
+  ),
+  LibraryViewMode viewMode = LibraryViewMode.sections,
 }) {
   return ProviderScope(
     overrides: [
@@ -116,6 +179,13 @@ Widget _app({
         (ref) async => ['Amr Diab', 'Fairuz', 'Mohamed Mounir', 'Films'],
       ),
       kindFilterProvider.overrideWith(() => _FixedKind(kind)),
+      mediaPermissionProvider.overrideWith(() => _FixedPermission(permission)),
+      libraryViewModeProvider.overrideWith(() => _FixedViewMode(viewMode)),
+      playlistProvider.overrideWith(
+        (ref) =>
+            Stream.value(Playlist([for (final i in _demoItems) Media(i.path)])),
+      ),
+      repeatModeProvider.overrideWith((ref) => Stream.value(PlaylistMode.loop)),
       playerProvider.overrideWithValue(_FakeController()),
       currentItemProvider.overrideWith((ref) => Stream.value(current)),
       playingProvider.overrideWith((ref) => Stream.value(true)),
@@ -192,7 +262,7 @@ void main() {
     await _shot(
       tester,
       '03-folder-ar',
-      _app(arabic: true),
+      _app(arabic: true, viewMode: LibraryViewMode.folders),
       interact: (tester) async {
         await tester.tap(find.text('Amr Diab').first);
       },
@@ -262,11 +332,100 @@ void main() {
     );
   });
 
+  testWidgets('permission card ar', (tester) async {
+    await _shot(
+      tester,
+      '12-permission-ar',
+      _app(
+        arabic: true,
+        permission: const MediaPermissionStatus(audio: false, video: false),
+      ),
+    );
+  });
+
+  testWidgets('permission card en', (tester) async {
+    await _shot(
+      tester,
+      '13-permission-en',
+      _app(
+        arabic: false,
+        kind: KindFilter.video,
+        permission: const MediaPermissionStatus(audio: false, video: false),
+      ),
+    );
+  });
+
+  testWidgets('favorites empty ar', (tester) async {
+    await _shot(
+      tester,
+      '14-favorites-empty-ar',
+      _app(arabic: true, kind: KindFilter.favorites),
+    );
+  });
+
   testWidgets('video library en', (tester) async {
     await _shot(
       tester,
       '10-video-en',
       _app(arabic: false, kind: KindFilter.video),
+    );
+  });
+
+  testWidgets('queue sheet ar', (tester) async {
+    await _shot(
+      tester,
+      '15-queue-ar',
+      _app(arabic: true, current: _demoItems.first),
+      interact: (tester) async {
+        await tester.tap(find.byIcon(Icons.queue_music_rounded).first);
+      },
+    );
+  });
+
+  testWidgets('video sections ar', (tester) async {
+    await _shot(
+      tester,
+      '16-video-sections-ar',
+      _app(arabic: true, kind: KindFilter.video),
+    );
+  });
+
+  testWidgets('search ar', (tester) async {
+    await _shot(
+      tester,
+      '17-search-ar',
+      _app(arabic: true),
+      interact: (tester) async {
+        await tester.tapAt(
+          tester.getCenter(find.byIcon(Icons.search_rounded).first),
+        );
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField), 'Tamally');
+        await tester.pump(const Duration(milliseconds: 300));
+      },
+    );
+  });
+
+  testWidgets('layout dialog ar', (tester) async {
+    await _shot(
+      tester,
+      '18-layout-ar',
+      _app(arabic: true, kind: KindFilter.video),
+      interact: (tester) async {
+        await tester.tap(find.byIcon(Icons.tune_rounded).first);
+      },
+    );
+  });
+
+  testWidgets('grid ar', (tester) async {
+    await _shot(
+      tester,
+      '19-grid-ar',
+      _app(
+        arabic: true,
+        kind: KindFilter.video,
+        viewMode: LibraryViewMode.grid,
+      ),
     );
   });
 }

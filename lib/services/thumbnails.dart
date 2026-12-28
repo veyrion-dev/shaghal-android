@@ -97,7 +97,7 @@ class Thumbnails {
       final dir = _dir ??= await _cacheDir();
       final st = File(path).statSync();
       final key = _key(
-        '$path|${st.modified.millisecondsSinceEpoch}|${st.size}',
+        'v2|$path|${st.modified.millisecondsSinceEpoch}|${st.size}',
       );
       final img = File(p.join(dir.path, '$key.jpg'));
       final none = File(p.join(dir.path, '$key.none'));
@@ -128,7 +128,7 @@ class Thumbnails {
       final dir = _dir ??= await _cacheDir();
       final st = File(path).statSync();
       final key = _key(
-        '$path|${st.modified.millisecondsSinceEpoch}|${st.size}',
+        'v2|$path|${st.modified.millisecondsSinceEpoch}|${st.size}',
       );
       final img = File(p.join(dir.path, '$key.jpg'));
       final none = File(p.join(dir.path, '$key.none'));

@@ -28,7 +28,7 @@ List<_Sec> _sections(bool ar) => ar
         ),
         _Sec(
           '2. ملفاتك وخصوصيتك',
-          'يشغّل Shaghal ملفات الوسائط المخزّنة على جهازك. لا توجد حسابات ولا إعلانات ولا أدوات تحليل، ولا يرفع التطبيق ملفاتك ولا يجمع بيانات شخصية. مكتبتك في مجلد التطبيق على جهازك (Android/data/dev.ahmed.shaghal/files/Shaghal) ومفضلتك وإعداداتك على جهازك. أنت وحدك المسؤول عن الملفات التي تستوردها أو تنزّلها وعن امتلاكك الحق في تشغيلها.',
+          'يشغّل Shaghal ملفات الوسائط المخزّنة على جهازك. لا توجد حسابات ولا إعلانات ولا أدوات تحليل، ولا يرفع التطبيق ملفاتك ولا يجمع بيانات شخصية. إذا منحت إذن الوصول إلى ملفات الجهاز (صوت/فيديو) يستخدمه التطبيق فقط لعرض وتشغيل الملفات الموجودة أصلاً على هاتفك مقسومة حسب النوع، ولا يغادر أيٌّ منها جهازك. مكتبة الاستيراد والتنزيل في مجلد التطبيق على جهازك (Android/data/dev.ahmed.shaghal/files/Shaghal) ومفضلتك وإعداداتك على جهازك. أنت وحدك المسؤول عن الملفات التي تستوردها أو تنزّلها وعن امتلاكك الحق في تشغيلها.',
         ),
         _Sec('3. الاستخدام المقبول', 'توافق على عدم:', [
           'استخدام التطبيق لانتهاك حقوق النشر أو أي حقوق أخرى لأي شخص.',
@@ -70,7 +70,7 @@ List<_Sec> _sections(bool ar) => ar
         ),
         _Sec(
           '2. Your files and privacy',
-          'Shaghal plays media files stored on your device. It has no accounts, no ads and no analytics, and it does not upload your files or collect personal data. Your library lives in the app folder on your device (Android/data/dev.ahmed.shaghal/files/Shaghal); favorites and settings stay on your device. You remain solely responsible for the files you import or download and for having the right to play them.',
+          'Shaghal plays media files stored on your device. It has no accounts, no ads and no analytics, and it does not upload your files or collect personal data. If you grant media access (audio/video), the App uses it only to list and play files already on your phone, split by type; none of them leave your device. Your imported/downloaded library lives in the app folder on your device (Android/data/dev.ahmed.shaghal/files/Shaghal); favorites and settings stay on your device. You remain solely responsible for the files you import or download and for having the right to play them.',
         ),
         _Sec('3. Acceptable use', 'You agree not to:', [
           'use the App to infringe copyright or other rights of anyone;',

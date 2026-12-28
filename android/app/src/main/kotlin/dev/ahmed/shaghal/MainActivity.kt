@@ -1,6 +1,8 @@
 package dev.ahmed.shaghal
 
 import android.Manifest
+import android.app.Activity
+import android.content.ContentUris
 import android.content.Intent
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
@@ -9,7 +11,9 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.StatFs
+import android.provider.MediaStore
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
@@ -51,6 +55,10 @@ class MainActivity : AudioServiceActivity() {
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private var nativeChannel: MethodChannel? = null
     private val pendingSharedUrls = mutableListOf<String>()
+    // Pending Dart results for system dialogs (permission request and
+    // MediaStore delete confirmation), completed in the callbacks.
+    private var permissionResult: MethodChannel.Result? = null
+    private var deleteResult: MethodChannel.Result? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -171,6 +179,52 @@ class MainActivity : AudioServiceActivity() {
                             }
                         }
                     }
+                    "checkMediaPermission" ->
+                        result.success(mediaPermissionStatus())
+                    "requestMediaPermission" -> {
+                        val missing = missingMediaPermissions()
+                        if (missing.isEmpty()) {
+                            result.success(mediaPermissionStatus())
+                        } else {
+                            permissionResult?.success(mediaPermissionStatus())
+                            permissionResult = result
+                            requestPermissions(
+                                missing.toTypedArray(), REQ_MEDIA_PERMISSION,
+                            )
+                        }
+                    }
+                    "openAppSettings" -> {
+                        startActivity(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:$packageName"),
+                            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                        result.success(null)
+                    }
+                    "queryMediaStore" -> {
+                        val isVideo = call.argument<Boolean>("isVideo") ?: true
+                        // Cursor walk over possibly thousands of rows:
+                        // IO thread, one compact list back to Dart.
+                        ioExecutor.execute {
+                            try {
+                                val rows = queryMediaStore(isVideo)
+                                runOnUiThread { result.success(rows) }
+                            } catch (e: Exception) {
+                                runOnUiThread {
+                                    result.error(
+                                        "mediastore-failed", e.message, null,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    "deleteMedia" -> {
+                        val id = call.argument<Number>("id")?.toLong()
+                        val isVideo = call.argument<Boolean>("isVideo") ?: true
+                        val path = call.argument<String>("path") ?: ""
+                        deleteDeviceMedia(id, isVideo, path, result)
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -238,11 +292,232 @@ class MainActivity : AudioServiceActivity() {
             }
     }
 
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_MEDIA_PERMISSION) {
+            permissionResult?.success(mediaPermissionStatus())
+            permissionResult = null
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?,
+    ) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_DELETE_MEDIA) {
+            deleteResult?.success(resultCode == Activity.RESULT_OK)
+            deleteResult = null
+        }
+    }
+
+    private fun granted(permission: String): Boolean =
+        checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+
+    /**
+     * Device-media permission state, split audio/video (Android 13+),
+     * with Android 14 partial video access reported separately.
+     * Android 12 and below use the single storage read permission.
+     */
+    private fun mediaPermissionStatus(): Map<String, Any?> {
+        if (Build.VERSION.SDK_INT < 33) {
+            val legacy = granted(Manifest.permission.READ_EXTERNAL_STORAGE)
+            return mapOf(
+                "audio" to legacy, "video" to legacy, "partialVideo" to false,
+            )
+        }
+        val video = granted(Manifest.permission.READ_MEDIA_VIDEO)
+        val partial = Build.VERSION.SDK_INT >= 34 && !video &&
+            granted(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+        return mapOf(
+            "audio" to granted(Manifest.permission.READ_MEDIA_AUDIO),
+            "video" to video,
+            "partialVideo" to partial,
+        )
+    }
+
+    private fun missingMediaPermissions(): List<String> {
+        if (Build.VERSION.SDK_INT < 33) {
+            return if (granted(Manifest.permission.READ_EXTERNAL_STORAGE)) {
+                emptyList()
+            } else {
+                listOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+        }
+        val missing = mutableListOf<String>()
+        if (!granted(Manifest.permission.READ_MEDIA_AUDIO)) {
+            missing.add(Manifest.permission.READ_MEDIA_AUDIO)
+        }
+        if (!granted(Manifest.permission.READ_MEDIA_VIDEO)) {
+            missing.add(Manifest.permission.READ_MEDIA_VIDEO)
+            // Asking for both together is what lets Android 14 offer
+            // "select photos and videos" partial access in the dialog.
+            if (Build.VERSION.SDK_INT >= 34) {
+                missing.add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+            }
+        }
+        return missing
+    }
+
+    /**
+     * All device audio or video from MediaStore, one compact map per
+     * file from cursor columns only (no per-file stat), so libraries
+     * of thousands return in a single channel call. Trashed/pending
+     * items are excluded where the columns exist. Runs on ioExecutor.
+     */
+    private fun queryMediaStore(isVideo: Boolean): List<Map<String, Any?>> {
+        val uri = if (isVideo) {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        } else {
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        }
+        val projection = mutableListOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.DATA,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.DATE_MODIFIED,
+            MediaStore.MediaColumns.DATE_ADDED,
+            MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
+        )
+        if (Build.VERSION.SDK_INT >= 29) {
+            projection.add(MediaStore.MediaColumns.RELATIVE_PATH)
+            projection.add(MediaStore.MediaColumns.DURATION)
+        }
+        val selection = when {
+            Build.VERSION.SDK_INT >= 30 ->
+                "${MediaStore.MediaColumns.IS_TRASHED} = 0 AND " +
+                    "${MediaStore.MediaColumns.IS_PENDING} = 0"
+            Build.VERSION.SDK_INT >= 29 ->
+                "${MediaStore.MediaColumns.IS_PENDING} = 0"
+            else -> null
+        }
+        val rows = mutableListOf<Map<String, Any?>>()
+        contentResolver.query(uri, projection.toTypedArray(), selection, null, null)
+            ?.use { cursor ->
+                fun col(name: String) = cursor.getColumnIndex(name)
+                val idCol = col(MediaStore.MediaColumns._ID)
+                val dataCol = col(MediaStore.MediaColumns.DATA)
+                val nameCol = col(MediaStore.MediaColumns.DISPLAY_NAME)
+                val sizeCol = col(MediaStore.MediaColumns.SIZE)
+                val modifiedCol = col(MediaStore.MediaColumns.DATE_MODIFIED)
+                val addedCol = col(MediaStore.MediaColumns.DATE_ADDED)
+                val bucketCol = col(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+                val relativeCol = col(MediaStore.MediaColumns.RELATIVE_PATH)
+                val durationCol = col(MediaStore.MediaColumns.DURATION)
+                while (cursor.moveToNext()) {
+                    val name = if (nameCol >= 0) cursor.getString(nameCol) else null
+                    var path = if (dataCol >= 0) cursor.getString(dataCol) else null
+                    if (path.isNullOrEmpty() && relativeCol >= 0 &&
+                        !name.isNullOrEmpty()
+                    ) {
+                        // Scoped storage fallback: RELATIVE_PATH is
+                        // relative to the primary storage root.
+                        val relative = cursor.getString(relativeCol) ?: ""
+                        @Suppress("DEPRECATION")
+                        val root = Environment.getExternalStorageDirectory().path
+                        path = "$root/$relative$name"
+                    }
+                    if (path.isNullOrEmpty()) continue
+                    rows.add(
+                        mapOf(
+                            "id" to if (idCol >= 0) cursor.getLong(idCol) else null,
+                            "path" to path,
+                            "name" to name,
+                            "size" to if (sizeCol >= 0) {
+                                cursor.getLong(sizeCol)
+                            } else {
+                                0L
+                            },
+                            "duration" to if (durationCol >= 0 &&
+                                !cursor.isNull(durationCol)
+                            ) {
+                                cursor.getLong(durationCol)
+                            } else {
+                                null
+                            },
+                            "modified" to if (modifiedCol >= 0) {
+                                cursor.getLong(modifiedCol)
+                            } else {
+                                0L
+                            },
+                            "added" to if (addedCol >= 0) {
+                                cursor.getLong(addedCol)
+                            } else {
+                                0L
+                            },
+                            "bucket" to if (bucketCol >= 0) {
+                                cursor.getString(bucketCol)
+                            } else {
+                                null
+                            },
+                        )
+                    )
+                }
+            }
+        return rows
+    }
+
+    /**
+     * Deletes a device media file the scoped-storage way: Android 11+
+     * shows the system delete-confirmation dialog
+     * (MediaStore.createDeleteRequest) and Dart hears the real
+     * outcome; older versions delete through the resolver/file.
+     */
+    private fun deleteDeviceMedia(
+        id: Long?,
+        isVideo: Boolean,
+        path: String,
+        result: MethodChannel.Result,
+    ) {
+        val collection = if (isVideo) {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        } else {
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        }
+        if (Build.VERSION.SDK_INT >= 30 && id != null) {
+            try {
+                val itemUri = ContentUris.withAppendedId(collection, id)
+                val pendingIntent = MediaStore.createDeleteRequest(
+                    contentResolver, listOf(itemUri),
+                )
+                deleteResult?.success(false)
+                deleteResult = result
+                startIntentSenderForResult(
+                    pendingIntent.intentSender, REQ_DELETE_MEDIA,
+                    null, 0, 0, 0,
+                )
+                return
+            } catch (e: Exception) {
+                result.success(false)
+                return
+            }
+        }
+        ioExecutor.execute {
+            val ok = try {
+                (id != null && contentResolver.delete(
+                    ContentUris.withAppendedId(collection, id), null, null,
+                ) > 0) || (path.isNotEmpty() && File(path).delete())
+            } catch (e: Exception) {
+                false
+            }
+            runOnUiThread { result.success(ok) }
+        }
+    }
+
     /**
      * Extracts one video frame as JPEG bytes, scaled down to at most
-     * [maxWidth] px wide (aspect preserved, never upscaled). Returns
-     * null when the file has no decodable frame (unsupported codec /
-     * container) so Dart keeps its gradient-placeholder fallback;
+     * [maxWidth] px wide (aspect preserved, never upscaled), skipping
+     * black intro frames (tries 1s, 10% and 25% of the duration).
+     * Returns null when the file has no decodable non-black frame
+     * (unsupported codec / container) so Dart keeps its
+     * gradient-placeholder fallback;
      * throws only for unreadable input, surfaced as a typed
      * "thumbnail-failed" channel error. Runs on [ioExecutor].
      */
@@ -255,37 +530,79 @@ class MainActivity : AudioServiceActivity() {
         val retriever = MediaMetadataRetriever()
         try {
             retriever.setDataSource(path)
-            val timeUs = timeMs.coerceAtLeast(0) * 1000L
-            var frame = retriever.getFrameAtTime(
-                timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-            ) ?: retriever.getFrameAtTime(
-                0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-            ) ?: return null
+            val durationMs = retriever.extractMetadata(
+                MediaMetadataRetriever.METADATA_KEY_DURATION,
+            )?.toLongOrNull() ?: 0L
+            // Many episodes open on a black intro frame, so a single
+            // 1s frame renders as a pure black rectangle. Try a few
+            // timestamps and keep the first frame that is not (nearly)
+            // black; if every candidate is black, return null so Dart
+            // shows its gradient placeholder instead of a black box.
+            val candidates = linkedSetOf(
+                timeMs.coerceAtLeast(0).toLong(),
+                durationMs / 10,
+                durationMs / 4,
+                0L,
+            ).filter { durationMs <= 0 || it < durationMs }
             val bound = maxWidth.coerceIn(16, 1920)
-            if (frame.width > bound) {
-                val scaledHeight =
-                    (frame.height.toLong() * bound / frame.width)
-                        .toInt().coerceAtLeast(1)
-                val scaled = Bitmap.createScaledBitmap(
-                    frame, bound, scaledHeight, true,
-                )
-                if (scaled !== frame) {
-                    frame.recycle()
-                    frame = scaled
+            for (candidateMs in candidates) {
+                val raw = retriever.getFrameAtTime(
+                    candidateMs * 1000L,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                ) ?: continue
+                var frame = raw
+                if (frame.width > bound) {
+                    val scaledHeight =
+                        (frame.height.toLong() * bound / frame.width)
+                            .toInt().coerceAtLeast(1)
+                    val scaled = Bitmap.createScaledBitmap(
+                        frame, bound, scaledHeight, true,
+                    )
+                    if (scaled !== frame) {
+                        frame.recycle()
+                        frame = scaled
+                    }
                 }
+                if (averageLuminance(frame) <= BLACK_LUMINANCE) {
+                    frame.recycle()
+                    continue
+                }
+                val out = ByteArrayOutputStream()
+                val ok = frame.compress(
+                    Bitmap.CompressFormat.JPEG, quality.coerceIn(1, 100), out,
+                )
+                frame.recycle()
+                return if (ok && out.size() > 0) out.toByteArray() else null
             }
-            val out = ByteArrayOutputStream()
-            val ok = frame.compress(
-                Bitmap.CompressFormat.JPEG, quality.coerceIn(1, 100), out,
-            )
-            frame.recycle()
-            return if (ok && out.size() > 0) out.toByteArray() else null
+            return null
         } finally {
             try {
                 retriever.release()
             } catch (_: Exception) {
             }
         }
+    }
+
+    /** Mean luminance (0..255) over a coarse pixel grid. */
+    private fun averageLuminance(bitmap: Bitmap): Double {
+        val stepX = (bitmap.width / 16).coerceAtLeast(1)
+        val stepY = (bitmap.height / 16).coerceAtLeast(1)
+        var sum = 0.0
+        var count = 0
+        var y = stepY / 2
+        while (y < bitmap.height) {
+            var x = stepX / 2
+            while (x < bitmap.width) {
+                val pixel = bitmap.getPixel(x, y)
+                sum += 0.2126 * android.graphics.Color.red(pixel) +
+                    0.7152 * android.graphics.Color.green(pixel) +
+                    0.0722 * android.graphics.Color.blue(pixel)
+                count++
+                x += stepX
+            }
+            y += stepY
+        }
+        return if (count == 0) 0.0 else sum / count
     }
 
     /**
@@ -437,5 +754,9 @@ class MainActivity : AudioServiceActivity() {
         private const val NATIVE_CHANNEL = "dev.ahmed.shaghal/native"
         private const val UPDATE_CHANNEL = "dev.ahmed.shaghal/update"
         private val URL_REGEX = Regex("https?://[^\\s<>\"']+")
+        private const val REQ_MEDIA_PERMISSION = 7002
+        private const val REQ_DELETE_MEDIA = 7003
+        // Frames at or below this mean luminance count as black intro.
+        private const val BLACK_LUMINANCE = 10.0
     }
 }

@@ -45,6 +45,21 @@ installer's confirmation.
 - **Background playback.** Foreground media service with notification,
   lock-screen and headset controls, shuffle, 0.5x–2.0x speed, ±10s skip,
   queue playback, and position/track resume across restarts.
+- **Automatic device discovery.** With your permission (asked in-app,
+  never at launch), Shaghal finds the audio and video already on your
+  phone via MediaStore and splits them strictly by type: the Video tab
+  shows only videos, the Music tab only audio, Favorites both. Folders
+  keep their real structure (DCIM, Movies, Download, Music…), nothing
+  is copied or moved, and refresh re-scans. Android 14 partial video
+  access is supported.
+- **Queue, sections, layout & search.** «Now playing queue» sheet from the
+  mini/full player (tap to jump, drag to reorder, repeat off/all/one,
+  remove items); video tab opens with a Short videos row (≤3 min) over a
+  flat Videos list, music gets the same flat list; layout dialog switches
+  Sections / List / Grid and sorts by date, name, duration, size or play
+  count (ascending/descending, persisted); search across video + audio
+  and a recently-played history (last 50, with play counts). Folder view
+  stays one chip away and manual folder order still wins inside it.
 - **Folder-first library.** One folder per artist (nested folders kept),
   sort by folder/date/name, favorites, swipe to delete, move files
   between folders, manual drag ordering, folder icons/photos, and
@@ -65,17 +80,27 @@ installer's confirmation.
 
 ## Where your files live
 
-The library is the app folder on your device:
+Two sources merge into one library, split by type:
+
+1. **Your device's own files** (automatic discovery): after you allow
+   media access from the in-app card, everything MediaStore knows —
+   DCIM, Movies, Download, Music, your anime folders — appears in
+   place, videos in the Video tab and music in the Music tab. Files
+   are not copied; deleting one asks through the system confirmation,
+   and moving device files inside the app is not possible (use a file
+   manager, or import a copy).
+2. **The app folder** for imports, downloads, and conversions:
 
 ```
 Android/data/dev.ahmed.shaghal/files/Shaghal/
 ```
 
-No storage permission is needed. You can copy music/videos there with any
-file manager (folders are kept—one folder per artist works best), or use
-**Import files / Import folder** inside the app, which copies through the
-system picker. Downloads and conversions land in the same library.
-Deleting the app deletes this folder, so keep your originals elsewhere.
+You can copy music/videos there with any file manager (folders are
+kept—one folder per artist works best), or use **Import files /
+Import folder** inside the app, which copies through the system
+picker. A file that is in both places appears once. Deleting the app
+deletes the app folder, so keep your originals elsewhere. Without the
+media permission, only the app folder shows — the app still works.
 
 ## Supported formats
 
@@ -127,7 +152,9 @@ What changed from the iPhone original, and why:
 ## Privacy
 
 No accounts, no ads, no analytics. Your library, favorites, and settings
-stay on your device. The app only uses the network for links you paste or
+stay on your device. The media permission (audio/video) is used only to
+list and play files already on your phone; nothing about them leaves
+the device. The app only uses the network for links you paste or
 share (downloader/browser/folder images), the optional extractor API you
 configure, and the manual update check.
 

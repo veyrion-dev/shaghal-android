@@ -29,8 +29,8 @@ const String kUpdateManifestUrl =
     'https://github.com/veyrion-dev/shaghal-android/releases/latest/download/update.json';
 
 /// Current release identity; keep in step with pubspec.yaml.
-const String kCurrentVersionName = '1.0.0';
-const int kCurrentVersionCode = 1;
+const String kCurrentVersionName = '1.1.0';
+const int kCurrentVersionCode = 2;
 
 class UpdateArtifact {
   const UpdateArtifact({

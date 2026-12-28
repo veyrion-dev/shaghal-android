@@ -1,15 +1,30 @@
 import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+// ignore: depend_on_referenced_packages
+import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:shaghal/core/media_formats.dart';
 import 'package:shaghal/models/convert_item.dart';
 import 'package:shaghal/models/download_item.dart';
 import 'package:shaghal/models/media_item.dart';
+import 'package:shaghal/services/device_media.dart';
 import 'package:shaghal/services/library_scanner.dart';
 import 'package:shaghal/services/thumbnails.dart';
 import 'package:shaghal/state/providers.dart';
+
+class _FakePathProvider extends PathProviderPlatform {
+  _FakePathProvider(this.dir);
+  final String dir;
+  @override
+  Future<String?> getApplicationSupportPath() async => dir;
+  @override
+  Future<String?> getApplicationDocumentsPath() async => dir;
+  @override
+  Future<String?> getTemporaryPath() async => dir;
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -279,6 +294,395 @@ void main() {
     test('no decodable frame (null from native) stays null', () async {
       messenger.setMockMethodCallHandler(channel, (call) async => null);
       expect(await videoFrame('/lib/Artist/clip.avi'), isNull);
+    });
+  });
+
+  group('device media discovery (MediaStore)', () {
+    Map<String, Object?> row(
+      String path, {
+      int id = 1,
+      int size = 1000,
+      int modified = 1766000000,
+      int? duration = 60000,
+    }) => {
+      'id': id,
+      'path': path,
+      'name': p.basename(path),
+      'size': size,
+      'duration': duration,
+      'modified': modified,
+      'added': modified,
+      'bucket': p.basename(p.dirname(path)),
+    };
+
+    test('rows parse to device items with nested folder structure', () {
+      final items = parseMediaStoreRows([
+        row('/storage/emulated/0/DCIM/Camera/VID_1.mp4', id: 7),
+        row('/storage/emulated/0/ملفاتي/أنمي/الحلقة 1.mkv', id: 8),
+        row('/storage/emulated/0/Movies/film.webm', id: 9),
+        row('/storage/emulated/0/loose.mp4', id: 10),
+      ], isVideo: true);
+      expect(items, hasLength(4));
+      expect(items[0].folder, 'DCIM/Camera');
+      expect(items[1].folder, 'ملفاتي/أنمي');
+      expect(items[2].folder, 'Movies');
+      expect(items[3].folder, '');
+      expect(items.every((i) => i.fromDevice && i.isVideo), isTrue);
+      expect(items[0].mediaId, 7);
+      expect(items[0].durationMs, 60000);
+      expect(
+        items[0].modified,
+        DateTime.fromMillisecondsSinceEpoch(1766000000 * 1000),
+      );
+    });
+
+    test('audio rows, external card, hidden and broken rows', () {
+      final items = parseMediaStoreRows([
+        row('/storage/emulated/0/Music/Amr Diab/song.opus'),
+        row('/storage/1234-ABCD/Music/card.flac'),
+        row('/storage/emulated/0/Download/.trashed-123-clip.mp4'),
+        row('/storage/emulated/0/.hidden/secret.mp3'),
+        {'id': 3, 'path': '', 'name': 'x.mp3'},
+        {'id': 4, 'name': 'no-path.mp3'},
+        'not-a-map',
+      ], isVideo: false);
+      expect(items, hasLength(2));
+      expect(items[0].folder, 'Music/Amr Diab');
+      expect(items[0].isVideo, isFalse);
+      expect(items[1].folder, 'Music');
+    });
+
+    test('merge dedupes by path, app-folder copy wins', () {
+      MediaItem app(String path, String folder) => MediaItem(
+        path: path,
+        folder: folder,
+        modified: DateTime(2026),
+        size: 1,
+        isVideo: true,
+      );
+      const root =
+          '/storage/emulated/0/Android/data/dev.ahmed.shaghal/files/Shaghal';
+      final appItems = [
+        app('$root/Downloads/clip.mp4', 'Downloads'),
+        app('$root/Films/movie.mkv', 'Films'),
+      ];
+      final deviceItems = parseMediaStoreRows([
+        row('$root/Downloads/clip.mp4', id: 1),
+        row('/storage/emulated/0/Movies/movie.mkv', id: 2),
+        row('/storage/emulated/0/Movies/movie.mkv', id: 2),
+      ], isVideo: true);
+      final merged = mergeLibraryItems(appItems, deviceItems);
+      expect(merged, hasLength(3));
+      final clip = merged.firstWhere((i) => i.name == 'clip');
+      expect(clip.folder, 'Downloads');
+      expect(clip.fromDevice, isFalse);
+      expect(merged.where((i) => i.path.contains('/Movies/')), hasLength(1));
+    });
+
+    test('strict type split counts on a mixed library', () {
+      final all = [
+        ...parseMediaStoreRows([
+          row('/storage/emulated/0/DCIM/a.mp4'),
+          row('/storage/emulated/0/Movies/b.mkv'),
+          row('/storage/emulated/0/ملفاتي/c.webm'),
+        ], isVideo: true),
+        ...parseMediaStoreRows([
+          row('/storage/emulated/0/Music/d.opus'),
+          row('/storage/emulated/0/Download/e.mp3'),
+        ], isVideo: false),
+        MediaItem(
+          path: '/app/Downloads/f.mp4',
+          folder: 'Downloads',
+          modified: DateTime(2026),
+          size: 1,
+          isVideo: true,
+        ),
+        MediaItem(
+          path: '/app/Artist/g.flac',
+          folder: 'Artist',
+          modified: DateTime(2026),
+          size: 1,
+          isVideo: false,
+        ),
+      ];
+      final split = splitByKind(all);
+      expect(split.video, hasLength(4));
+      expect(split.audio, hasLength(3));
+      expect(split.video.every((i) => i.isVideo), isTrue);
+      expect(split.audio.every((i) => !i.isVideo), isTrue);
+    });
+
+    test('permission status drives the explanation card', () {
+      expect(MediaPermissionStatus.unknown.showCard, isFalse);
+      expect(
+        const MediaPermissionStatus(audio: true, video: true).showCard,
+        isFalse,
+      );
+      expect(
+        const MediaPermissionStatus(audio: false, video: false).showCard,
+        isTrue,
+      );
+      // Partial video access still offers full access, audio granted.
+      const partial = MediaPermissionStatus(
+        audio: true,
+        video: false,
+        partialVideo: true,
+      );
+      expect(partial.showCard, isTrue);
+      expect(partial.anyGranted, isTrue);
+      expect(
+        MediaPermissionStatus.fromMap({
+          'audio': true,
+          'video': false,
+          'partialVideo': true,
+        }),
+        partial,
+      );
+    });
+
+    test('device favorites key by full path, app favorites unchanged', () {
+      final device = parseMediaStoreRows([
+        row('/storage/emulated/0/Music/song.opus'),
+      ], isVideo: false).single;
+      final appCopy = MediaItem(
+        path: '/app/Music/song.opus',
+        folder: 'Music',
+        modified: DateTime(2026),
+        size: 1,
+        isVideo: false,
+      );
+      expect(favKey(device), 'device:/storage/emulated/0/Music/song.opus');
+      expect(favKey(appCopy), 'Music/song.opus');
+      expect(favKey(device), isNot(favKey(appCopy)));
+    });
+  });
+
+  group('queue, shorts, search, history', () {
+    MediaItem item(
+      String name, {
+      bool video = false,
+      int? dur,
+      int size = 1,
+      DateTime? modified,
+      String folder = 'F',
+    }) => MediaItem(
+      path: '/lib/$folder/$name',
+      folder: folder,
+      modified: modified ?? DateTime(2026),
+      size: size,
+      isVideo: video,
+      durationMs: dur,
+    );
+
+    test('queue entries follow player order incl. shuffle and duplicates', () {
+      final a = item('a.mp3'), b = item('b.mp3'), c = item('c.mp3');
+      final entries = queueEntriesFor(
+        [a, b, c, a],
+        ['/lib/F/c.mp3', '/lib/F/a.mp3', '/lib/F/a.mp3', '/lib/F/b.mp3'],
+      );
+      expect(entries.map((e) => e.name), ['c', 'a', 'a', 'b']);
+      // Unknown uri is skipped, missing queue items stay at the end.
+      expect(queueEntriesFor([a, b], ['/nope.mp3']).map((e) => e.name), [
+        'a',
+        'b',
+      ]);
+    });
+
+    test('reorder uses ReorderableListView index semantics', () {
+      final items = [
+        item('a.mp3'),
+        item('b.mp3'),
+        item('c.mp3'),
+        item('d.mp3'),
+      ];
+      expect(reorderQueueEntries(items, 0, 3)!.map((e) => e.name), [
+        'b',
+        'c',
+        'a',
+        'd',
+      ]);
+      expect(reorderQueueEntries(items, 3, 0)!.map((e) => e.name), [
+        'd',
+        'a',
+        'b',
+        'c',
+      ]);
+      expect(reorderQueueEntries(items, 1, 1), isNull);
+      expect(reorderQueueEntries(items, 1, 2), isNull);
+      expect(reorderQueueEntries(items, 9, 0), isNull);
+    });
+
+    test('short videos: <=3min known duration, newest first', () {
+      final all = [
+        item(
+          'old-short.mp4',
+          video: true,
+          dur: 60000,
+          modified: DateTime(2026, 1, 1),
+        ),
+        item(
+          'new-short.mp4',
+          video: true,
+          dur: 179000,
+          modified: DateTime(2026, 2, 1),
+        ),
+        item('long.mp4', video: true, dur: 3600000),
+        item('unknown.mp4', video: true),
+        item('song.mp3', dur: 60000),
+        item(
+          'edge.mp4',
+          video: true,
+          dur: 180000,
+          modified: DateTime(2026, 1, 15),
+        ),
+      ];
+      expect(shortVideos(all).map((e) => e.name), [
+        'new-short',
+        'edge',
+        'old-short',
+      ]);
+    });
+
+    test('search matches title and folder across types', () {
+      final all = [
+        item('Tamally Maak.opus', folder: 'Amr Diab'),
+        item('episode 1.mkv', video: true, folder: 'أنمي'),
+        item('other.mp3', folder: 'Fairuz'),
+      ];
+      expect(searchLibrary(all, 'tamally').single.name, 'Tamally Maak');
+      expect(searchLibrary(all, 'أنمي').single.isVideo, isTrue);
+      expect(searchLibrary(all, '  '), isEmpty);
+      expect(searchLibrary(all, 'zzz'), isEmpty);
+    });
+  });
+
+  group('layout sort + play counts', () {
+    MediaItem item(String name, {int size = 1, int? dur, DateTime? modified}) =>
+        MediaItem(
+          path: '/lib/$name',
+          folder: '',
+          modified: modified ?? DateTime(2026),
+          size: size,
+          isVideo: true,
+          durationMs: dur,
+        );
+
+    final items = [
+      item('b.mp4', size: 30, dur: 3000, modified: DateTime(2026, 1, 2)),
+      item('a.mp4', size: 10, dur: 1000, modified: DateTime(2026, 1, 3)),
+      item('c.mp4', size: 20, modified: DateTime(2026, 1, 1)),
+    ];
+    const counts = {'/lib/a.mp4': 5, '/lib/c.mp4': 9};
+
+    List<String> names(LibrarySort sort) => sortMediaItems(
+      items,
+      sort,
+      playCounts: counts,
+    ).map((e) => e.name).toList();
+
+    test('all five fields, both directions', () {
+      expect(
+        names(const LibrarySort(field: LibrarySortField.date, ascending: true)),
+        ['c', 'b', 'a'],
+      );
+      expect(names(const LibrarySort(field: LibrarySortField.date)), [
+        'a',
+        'b',
+        'c',
+      ]);
+      expect(
+        names(const LibrarySort(field: LibrarySortField.name, ascending: true)),
+        ['a', 'b', 'c'],
+      );
+      expect(names(const LibrarySort(field: LibrarySortField.name)), [
+        'c',
+        'b',
+        'a',
+      ]);
+      // Unknown duration counts as zero.
+      expect(
+        names(
+          const LibrarySort(field: LibrarySortField.duration, ascending: true),
+        ),
+        ['c', 'a', 'b'],
+      );
+      expect(names(const LibrarySort(field: LibrarySortField.duration)), [
+        'b',
+        'a',
+        'c',
+      ]);
+      expect(
+        names(const LibrarySort(field: LibrarySortField.size, ascending: true)),
+        ['a', 'c', 'b'],
+      );
+      expect(names(const LibrarySort(field: LibrarySortField.size)), [
+        'b',
+        'c',
+        'a',
+      ]);
+      expect(
+        names(
+          const LibrarySort(field: LibrarySortField.playCount, ascending: true),
+        ),
+        ['b', 'a', 'c'],
+      );
+      expect(names(const LibrarySort(field: LibrarySortField.playCount)), [
+        'c',
+        'a',
+        'b',
+      ]);
+    });
+
+    test('history record increments play count and reorders', () {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final history = container.read(historyProvider.notifier);
+      final a = item('a.mp4');
+      final b = item('b.mp4');
+      history.record(a);
+      history.record(b);
+      history.record(a);
+      final entries = container.read(historyProvider);
+      expect(entries.map((e) => e.path), ['/lib/a.mp4', '/lib/b.mp4']);
+      expect(entries.first.count, 2);
+      expect(container.read(playCountsProvider), {
+        '/lib/a.mp4': 2,
+        '/lib/b.mp4': 1,
+      });
+    });
+
+    test('layout mode + sort persist through pref files', () async {
+      final dir = await Directory.systemTemp.createTemp('shaghal_prefs_');
+      addTearDown(() => dir.delete(recursive: true));
+      final original = PathProviderPlatform.instance;
+      PathProviderPlatform.instance = _FakePathProvider(dir.path);
+      addTearDown(() => PathProviderPlatform.instance = original);
+
+      final first = ProviderContainer();
+      await first
+          .read(libraryViewModeProvider.notifier)
+          .set(LibraryViewMode.grid);
+      await first
+          .read(librarySortProvider.notifier)
+          .set(
+            const LibrarySort(
+              field: LibrarySortField.playCount,
+              ascending: true,
+            ),
+          );
+      first.dispose();
+
+      final second = ProviderContainer();
+      addTearDown(second.dispose);
+      // Load is async in build(); trigger it, then let it land.
+      second.read(libraryViewModeProvider);
+      second.read(librarySortProvider);
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(second.read(libraryViewModeProvider), LibraryViewMode.grid);
+      expect(
+        second.read(librarySortProvider),
+        const LibrarySort(field: LibrarySortField.playCount, ascending: true),
+      );
     });
   });
 }

@@ -150,11 +150,8 @@ class LibraryPage extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final sections = ref.watch(sectionsProvider);
-    final sort = ref.watch(sortModeProvider);
     final kindTab = ref.watch(kindFilterProvider);
     final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
-    final s = ref.watch(stringsProvider);
     final hasCurrent = ref.watch(
       currentItemProvider.select((v) => v.value != null),
     );
@@ -175,6 +172,13 @@ class LibraryPage extends ConsumerWidget {
                 Column(
                   children: [
                     const _Header(),
+                    if (kindTab == KindFilter.audio ||
+                        kindTab == KindFilter.video ||
+                        kindTab == KindFilter.favorites)
+                      const _MediaPermissionCard(),
+                    if (kindTab == KindFilter.audio ||
+                        kindTab == KindFilter.video)
+                      const _ViewChips(),
                     Expanded(
                       child: _TabSwitcher(
                         index: switch (kindTab) {
@@ -193,16 +197,14 @@ class LibraryPage extends ConsumerWidget {
                             ? const ConverterBody()
                             : kindTab == KindFilter.favorites
                             ? const _FavoritesBody()
-                            : sort == SortMode.folder
+                            : ref.watch(libraryViewModeProvider) ==
+                                  LibraryViewMode.folders
                             ? const _FolderBody(path: '')
-                            : sections.when(
-                                loading: () => const Center(
-                                  child: CircularProgressIndicator(),
-                                ),
-                                error: (e, _) => Center(
-                                  child: Text('${s.t('حصل خطأ', 'Error')}: $e'),
-                                ),
-                                data: (data) => _SectionList(sections: data),
+                            : _MediaSectionsBody(
+                                kind: kindTab,
+                                showShorts:
+                                    ref.watch(libraryViewModeProvider) ==
+                                    LibraryViewMode.sections,
                               ),
                       ),
                     ),
@@ -227,7 +229,8 @@ class LibraryPage extends ConsumerWidget {
                           if (showLocate)
                             _LocateTrackButton(
                               folderPath:
-                                  sort == SortMode.folder &&
+                                  ref.watch(libraryViewModeProvider) ==
+                                          LibraryViewMode.folders &&
                                       kindTab != KindFilter.favorites
                                   ? ''
                                   : null,
@@ -279,24 +282,38 @@ class _TabSwitcherState extends State<_TabSwitcher> {
     final dir = forward ? 1.0 : -1.0;
     final current = ValueKey<int>(widget.index);
 
-    return AnimatedSwitcher(
-      duration: const Duration(milliseconds: 360),
-      switchInCurve: Curves.easeOutCubic,
-      switchOutCurve: Curves.easeInCubic,
-      transitionBuilder: (child, anim) {
-        final incoming = child.key == current;
-        final slide = Tween<Offset>(
-          begin: Offset(incoming ? dir * 0.35 : -dir * 0.35, 0),
-          end: Offset.zero,
-        ).animate(anim);
-        return FadeTransition(
-          opacity: anim,
-          child: SlideTransition(position: slide, child: child),
-        );
-      },
-      child: KeyedSubtree(
-        key: current,
-        child: RepaintBoundary(child: widget.child),
+    // ClipRect + خروج سريع: من غيرهم القايمة القديمة بتفضل باينة
+    // شبح فوق الصفحة الجديدة (خصوصاً المفضلة الفاضية) طول الانتقال.
+    return ClipRect(
+      child: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 360),
+        switchInCurve: Curves.easeOutCubic,
+        switchOutCurve: Curves.easeInCubic,
+        layoutBuilder: (currentChild, previousChildren) => Stack(
+          fit: StackFit.expand,
+          clipBehavior: Clip.hardEdge,
+          children: [...previousChildren, ?currentChild],
+        ),
+        transitionBuilder: (child, anim) {
+          final incoming = child.key == current;
+          final slide = Tween<Offset>(
+            begin: Offset(incoming ? dir * 0.35 : -dir * 0.35, 0),
+            end: Offset.zero,
+          ).animate(anim);
+          return FadeTransition(
+            // اللي خارج بيختفي أسرع بكتير من اللي داخل، فمفيش نص
+            // شبحي بيعدي فوق المحتوى الجديد.
+            opacity: CurvedAnimation(
+              parent: anim,
+              curve: incoming ? Curves.easeOut : Curves.easeInQuart,
+            ),
+            child: SlideTransition(position: slide, child: child),
+          );
+        },
+        child: KeyedSubtree(
+          key: current,
+          child: RepaintBoundary(child: widget.child),
+        ),
       ),
     );
   }
@@ -580,6 +597,8 @@ class _Header extends ConsumerWidget {
                         : (isConv
                               ? s.t('المحول', 'Converter')
                               : s.t('الإعدادات', 'Settings')),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       fontSize: 34,
                       fontWeight: FontWeight.w800,
@@ -593,6 +612,9 @@ class _Header extends ConsumerWidget {
                       isDl
                           ? s.t('$count عملية تحميل', '$count downloads')
                           : s.t('$count عملية تحويل', '$count conversions'),
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 13, color: context.fg54),
                     ),
                   ],
@@ -632,10 +654,23 @@ class _Header extends ConsumerWidget {
       switch (a) {
         case _Act.sortFolder:
           ref.read(sortModeProvider.notifier).set(SortMode.folder);
+          ref
+              .read(libraryViewModeProvider.notifier)
+              .set(LibraryViewMode.folders);
         case _Act.sortDate:
           ref.read(sortModeProvider.notifier).set(SortMode.date);
+          if (ref.read(libraryViewModeProvider) == LibraryViewMode.folders) {
+            ref
+                .read(libraryViewModeProvider.notifier)
+                .set(LibraryViewMode.list);
+          }
         case _Act.sortName:
           ref.read(sortModeProvider.notifier).set(SortMode.name);
+          if (ref.read(libraryViewModeProvider) == LibraryViewMode.folders) {
+            ref
+                .read(libraryViewModeProvider.notifier)
+                .set(LibraryViewMode.list);
+          }
         case _Act.kindAll:
           ref.read(kindFilterProvider.notifier).set(KindFilter.all);
         case _Act.kindAudio:
@@ -674,6 +709,8 @@ class _Header extends ConsumerWidget {
                   isFav
                       ? s.t('المفضلة', 'Favorites')
                       : s.t('المكتبة', 'Library'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 34,
                     fontWeight: FontWeight.w800,
@@ -682,30 +719,162 @@ class _Header extends ConsumerWidget {
                   ),
                 ),
                 const SizedBox(height: 2),
-                Text(
-                  isFav
-                      ? '${s.t('المفضلة', 'Favorites')} · ${s.t('$count ملف', '$count files')}'
-                      : '$sortLabel · $kindLabel · ${s.t('$count ملف', '$count files')}',
-                  style: TextStyle(fontSize: 13, color: context.fg54),
+                // سطر واحد بيتصغّر ليناسب العرض بدل ما يتقص من الطرف
+                // (كان بيظهر «درات · فيديو» مقصوص في العربي).
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Text(
+                    isFav
+                        ? '${s.t('المفضلة', 'Favorites')} · ${s.t('$count ملف', '$count files')}'
+                        : '$sortLabel · $kindLabel · ${s.t('$count ملف', '$count files')}',
+                    maxLines: 1,
+                    softWrap: false,
+                    style: TextStyle(fontSize: 13, color: context.fg54),
+                  ),
                 ),
               ],
             ),
           ),
-          if (!isFav) ...[
-            GlassIconButton(
-              icon: Icons.create_new_folder_rounded,
-              size: 46,
-              iconSize: 22,
-              onPressed: () => _createNewFolderDialog(context, ref, s),
+          GlassIconButton(
+            icon: Icons.search_rounded,
+            size: 46,
+            iconSize: 22,
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(builder: (_) => const _SearchPage()),
             ),
-            const SizedBox(width: 8),
-          ],
+          ),
+          const SizedBox(width: 8),
+          GlassIconButton(
+            icon: Icons.history_rounded,
+            size: 46,
+            iconSize: 22,
+            onPressed: () => _openHistorySheet(context),
+          ),
+          const SizedBox(width: 8),
+          GlassIconButton(
+            icon: Icons.tune_rounded,
+            size: 46,
+            iconSize: 22,
+            onPressed: () => _openLayoutDialog(context),
+          ),
+          const SizedBox(width: 8),
+
           GlassIconButton(
             icon: Icons.more_horiz_rounded,
             size: 46,
             onPressed: () => _showMenu(context, s, sort, kind, onSelected),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// بطاقة شرح إذن ملفات الجهاز: بتظهر بس لما الإذن ناقص، وبتشرح
+/// إن التطبيق هيتعرف على ملفات الجهاز تلقائياً ويقسمها فيديو
+/// ومزيكا. من غير الإذن مكتبة التطبيق بتشتغل عادي، والبطاقة
+/// بتتقفل لحد آخر الجلسة لو المستخدم مش عايز.
+class _MediaPermissionCard extends ConsumerStatefulWidget {
+  const _MediaPermissionCard();
+
+  @override
+  ConsumerState<_MediaPermissionCard> createState() =>
+      _MediaPermissionCardState();
+}
+
+class _MediaPermissionCardState extends ConsumerState<_MediaPermissionCard> {
+  bool _dismissed = false;
+  bool _asking = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final status = ref.watch(mediaPermissionProvider);
+    final s = ref.watch(stringsProvider);
+    if (_dismissed || !status.showCard) return const SizedBox.shrink();
+    final partial = status.partialVideo && !status.video;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+      child: Glass(
+        radius: 24,
+        padding: const EdgeInsets.fromLTRB(16, 14, 10, 14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(
+                  Icons.folder_open_rounded,
+                  size: 26,
+                  color: const Color(0xFF0A84FF),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    s.t(
+                      'ملفات جهازك تلقائياً',
+                      'Your device files, automatically',
+                    ),
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close_rounded, size: 20),
+                  color: context.fg54,
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => setState(() => _dismissed = true),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              partial
+                  ? s.t(
+                      'إنت مختار فيديوهات معينة بس. اسمح بالوصول الكامل عشان التطبيق يتعرف على كل الفيديوهات والمزيكا على جهازك ويقسمهم: الفيديوهات لوحدها والمزيكا لوحدها، من غير نسخ ولا نقل. كل حاجة على جهازك بس.',
+                      'You selected only some videos. Allow full access so the app finds all videos and music on your device and splits them: videos alone, music alone, with no copying or moving. Everything stays on your device.',
+                    )
+                  : s.t(
+                      'اسمح بالوصول لملفات الجهاز عشان التطبيق يتعرف عليها تلقائياً ويقسمها: الفيديوهات لوحدها والمزيكا لوحدها، من غير ما تنسخ أو تنقل حاجة. كل حاجة على جهازك بس، ومن غير الإذن ملفات التطبيق المستوردة والمنزّلة بتشتغل عادي.',
+                      'Allow access to device files so the app finds them automatically and splits them: videos alone, music alone, with no copying or moving. Everything stays on your device, and without permission your imported and downloaded files still work.',
+                    ),
+              style: TextStyle(fontSize: 13, height: 1.55, color: context.fg70),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                FilledButton(
+                  onPressed: _asking
+                      ? null
+                      : () async {
+                          setState(() => _asking = true);
+                          await ref
+                              .read(mediaPermissionProvider.notifier)
+                              .request();
+                          if (mounted) setState(() => _asking = false);
+                        },
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFF0A84FF),
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                  ),
+                  child: Text(s.t('اسمح بالوصول', 'Allow access')),
+                ),
+                const SizedBox(width: 8),
+                TextButton(
+                  onPressed: () =>
+                      ref.read(mediaPermissionProvider.notifier).openSettings(),
+                  child: Text(s.t('إعدادات التطبيق', 'App settings')),
+                ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -1034,8 +1203,8 @@ Widget _emptyMessage(BuildContext context, S s, {bool insideFolder = false}) =>
                   'This folder is empty.\nTap + above to add files or move files here.',
                 )
               : s.t(
-                  'مفيش ملفات هنا.\nدوس على ⋯ فوق ← استيراد ملفات أو فولدر، أو أنشئ فولدر جديد.',
-                  'No files here.\nTap ⋯ above → Import files or folder, or create a new folder.',
+                  'مفيش ملفات هنا.\nاسمح بالوصول لملفات الجهاز من البطاقة اللي فوق عشان تظهر تلقائياً، أو دوس على ⋯ فوق ← استيراد ملفات أو فولدر.',
+                  'No files here.\nAllow access to device files from the card above so they appear automatically, or tap ⋯ above → Import files or folder.',
                 ),
           textAlign: TextAlign.center,
           style: TextStyle(height: 1.7, color: context.fg70),
@@ -2265,85 +2434,6 @@ class _FolderTile extends StatelessWidget {
   }
 }
 
-class _SectionList extends ConsumerWidget {
-  const _SectionList({required this.sections});
-  final List<MediaSection> sections;
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final s = ref.watch(stringsProvider);
-    if (sections.isEmpty) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(32),
-          child: Text(
-            s.t(
-              'مفيش ملفات لسه.\nاستورد ملفات أو فولدر من القائمة، أو انقلها بنفسك '
-                  'إلى Android/data/dev.ahmed.shaghal/files/Shaghal وبعدها اضغط تحديث. '
-                  'الفولدرات هتتحفظ زي ما هي.',
-              'No files yet.\nImport files or a folder from the menu, or copy them '
-                  'yourself into Android/data/dev.ahmed.shaghal/files/Shaghal, '
-                  'then tap Refresh. Folders are kept as they are.',
-            ),
-            textAlign: TextAlign.center,
-            style: TextStyle(height: 1.7, color: context.fg70),
-          ),
-        ),
-      );
-    }
-
-    final rows = <_Row>[];
-    final queue = <MediaItem>[];
-    for (final s in sections) {
-      rows.add(_HeaderRow(s.title, s.items.length));
-      for (final i in s.items) {
-        rows.add(_TrackRow(i, queue.length));
-        queue.add(i);
-      }
-    }
-
-    return _scrollWatch(
-      ref,
-      ListView.builder(
-        padding: EdgeInsets.fromLTRB(
-          0,
-          4,
-          0,
-          200 + MediaQuery.paddingOf(context).bottom,
-        ),
-        itemCount: rows.length,
-        itemBuilder: (context, index) {
-          final row = rows[index];
-          return switch (row) {
-            _HeaderRow() => Padding(
-              padding: const EdgeInsets.fromLTRB(20, 18, 20, 6),
-              child: Text(
-                '${row.title}  ·  ${row.count}',
-                style: TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w700,
-                  color: context.fg70,
-                ),
-              ),
-            ),
-            _TrackRow() => _TrackTile(
-              key: ValueKey(row.item.path),
-              item: row.item,
-              onTap: () async {
-                final c = ref.read(playerProvider);
-                await c.playQueue(queue, row.queueIndex);
-                if (row.item.isVideo && context.mounted) {
-                  openFullPlayer(context);
-                }
-              },
-            ),
-          };
-        },
-      ),
-    );
-  }
-}
-
 Future<bool> _confirmDeleteDialog(
   BuildContext context,
   S s,
@@ -2387,8 +2477,16 @@ Future<void> _deleteItemConfirmed(
   MediaItem item,
 ) async {
   final messenger = ScaffoldMessenger.of(context);
-  await ref.read(libraryProvider.notifier).deleteItem(item);
-  _toast(messenger, s.t('تم حذف ${item.name}', 'Deleted ${item.name}'));
+  final ok = await ref.read(libraryProvider.notifier).deleteItem(item);
+  _toast(
+    messenger,
+    ok
+        ? s.t('تم حذف ${item.name}', 'Deleted ${item.name}')
+        : s.t(
+            'ما اتحذفش ${item.name} — يمكن رفضت تأكيد النظام',
+            '${item.name} was not deleted — the system confirmation may have been declined',
+          ),
+  );
 }
 
 Future<void> _moveItemsToFolder(
@@ -2420,6 +2518,15 @@ Future<void> _moveItemsToFolder(
 
   final messenger = ScaffoldMessenger.of(context);
   final moved = await ref.read(libraryProvider.notifier).moveItems(items, dest);
+  if (moved == 0 && items.any((i) => i.fromDevice)) {
+    _toast(
+      messenger,
+      s.t(
+        'ملفات الجهاز ما بتتنقلش من جوّه التطبيق — انقلها بمدير الملفات أو استوردها',
+        'Device files cannot be moved inside the app — move them with a file manager or import them',
+      ),
+    );
+  }
   if (moved > 0) {
     final destLabel = dest.isEmpty
         ? s.t('المجلد الرئيسي', 'Main folder')
@@ -2443,6 +2550,7 @@ Future<void> _openMultiMoveSheet(
   final all = ref.read(libraryProvider).value ?? const <MediaItem>[];
   final kind = ref.read(kindFilterProvider);
   final candidates = all.where((i) {
+    if (i.fromDevice) return false; // ملفات الجهاز ما بتتنقلش من التطبيق
     if (kind == KindFilter.audio && i.isVideo) return false;
     if (kind == KindFilter.video && !i.isVideo) return false;
     if (folderFilter != null && folderFilter.isNotEmpty) {
@@ -2517,6 +2625,22 @@ Future<void> _showTrackActions(
                   ),
                   const SizedBox(height: 10),
                   ListTile(
+                    leading: const Icon(Icons.playlist_play_rounded),
+                    title: Text(s.t('شغّل التالي', 'Play next')),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    onTap: () => Navigator.of(ctx).pop('next'),
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.queue_music_rounded),
+                    title: Text(s.t('ضيف لقائمة التشغيل', 'Add to queue')),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    onTap: () => Navigator.of(ctx).pop('queue'),
+                  ),
+                  ListTile(
                     leading: const Icon(Icons.drive_file_move_rounded),
                     title: Text(s.t('نقل إلى فولدر آخر', 'Move to folder')),
                     shape: RoundedRectangleBorder(
@@ -2557,7 +2681,26 @@ Future<void> _showTrackActions(
     ),
   );
   if (!context.mounted || act == null) return;
-  if (act == 'move') {
+  if (act == 'next') {
+    await ref.read(playerProvider).playNext(item);
+    if (context.mounted) {
+      _toast(
+        ScaffoldMessenger.of(context),
+        s.t('هيتشغّل بعد الحالي: ${item.name}', 'Playing next: ${item.name}'),
+      );
+    }
+  } else if (act == 'queue') {
+    await ref.read(playerProvider).addToQueue(item);
+    if (context.mounted) {
+      _toast(
+        ScaffoldMessenger.of(context),
+        s.t(
+          'اتضاف لقائمة التشغيل: ${item.name}',
+          'Added to queue: ${item.name}',
+        ),
+      );
+    }
+  } else if (act == 'move') {
     await _moveItemsToFolder(context, ref, s, [item]);
   } else if (act == 'multi') {
     await _openMultiMoveSheet(
@@ -2920,9 +3063,15 @@ class _MultiSelectMoveSheetState extends ConsumerState<_MultiSelectMoveSheet> {
 }
 
 class _TrackTile extends ConsumerWidget {
-  const _TrackTile({super.key, required this.item, required this.onTap});
+  const _TrackTile({
+    super.key,
+    required this.item,
+    required this.onTap,
+    this.showTypeBadge = false,
+  });
   final MediaItem item;
   final VoidCallback onTap;
+  final bool showTypeBadge;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -3019,7 +3168,20 @@ class _TrackTile extends ConsumerWidget {
                   ),
                   const SizedBox(height: 3),
                   Text(
-                    '${item.ext.toUpperCase()} · ${formatSize(item.size)}',
+                    [
+                      if (showTypeBadge)
+                        item.isVideo
+                            ? s.t('فيديو', 'Video')
+                            : s.t('صوت', 'Audio'),
+                      if (item.folder.isNotEmpty) item.folder.split('/').last,
+                      if (item.durationMs != null && item.durationMs! > 0)
+                        formatDuration(
+                          Duration(milliseconds: item.durationMs!),
+                        ),
+                      '${item.ext.toUpperCase()} · ${formatSize(item.size)}',
+                    ].join(' · '),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(fontSize: 13, color: context.fg54),
                   ),
                 ],
@@ -4319,4 +4481,990 @@ Future<void> _openBackgroundPicker(
       },
     ),
   );
+}
+
+// ───────────────── أقسام الفيديو/المزيكا والبحث والسجل ─────────────────
+
+/// شرائح وضع العرض: الكل (أقسام) / المجلدات / قائمة. الاختيار بيتحفظ.
+class _ViewChips extends ConsumerWidget {
+  const _ViewChips();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final s = ref.watch(stringsProvider);
+    final mode = ref.watch(libraryViewModeProvider);
+    final chips = [
+      (LibraryViewMode.sections, s.t('الكل', 'All'), Icons.dashboard_rounded),
+      (
+        LibraryViewMode.folders,
+        s.t('المجلدات', 'Folders'),
+        Icons.folder_rounded,
+      ),
+      (LibraryViewMode.list, s.t('قائمة', 'List'), Icons.view_list_rounded),
+      (LibraryViewMode.grid, s.t('شبكة', 'Grid'), Icons.grid_view_rounded),
+    ];
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: [
+            for (final (value, label, icon) in chips) ...[
+              GestureDetector(
+                onTap: () =>
+                    ref.read(libraryViewModeProvider.notifier).set(value),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: mode == value
+                        ? const Color(0xFF0A84FF)
+                        : context.fgA(0.08),
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: context.fgA(0.10), width: 0.5),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        icon,
+                        size: 16,
+                        color: mode == value ? Colors.white : context.fg70,
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        label,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: mode == value ? Colors.white : context.fg70,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+Widget _durationBadge(BuildContext context, MediaItem item) {
+  if (item.durationMs == null || item.durationMs! <= 0) {
+    return const SizedBox.shrink();
+  }
+  return Container(
+    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+    decoration: BoxDecoration(
+      color: Colors.black.withValues(alpha: 0.72),
+      borderRadius: BorderRadius.circular(7),
+    ),
+    child: Text(
+      formatDuration(Duration(milliseconds: item.durationMs!)),
+      style: const TextStyle(
+        color: Colors.white,
+        fontSize: 11,
+        fontWeight: FontWeight.w700,
+      ),
+    ),
+  );
+}
+
+/// صورة مصغّرة 16:9 للفيديو مع شارة المدة.
+class _VideoThumb extends ConsumerWidget {
+  const _VideoThumb({required this.item, required this.width, this.height});
+  final MediaItem item;
+  final double width;
+  final double? height;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final thumb = ref.watch(thumbProvider(item.path)).value;
+    final height = this.height ?? width * 9 / 16;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(14),
+      child: SizedBox(
+        width: width,
+        height: height,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            if (thumb != null)
+              Image.file(
+                File(thumb),
+                fit: BoxFit.cover,
+                gaplessPlayback: true,
+                errorBuilder: (context, error, stack) => Artwork(
+                  path: item.path,
+                  size: width,
+                  radius: 0,
+                  isVideo: true,
+                ),
+              )
+            else
+              Artwork(path: item.path, size: width, radius: 0, isVideo: true),
+            PositionedDirectional(
+              end: 6,
+              bottom: 6,
+              child: _durationBadge(context, item),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// جسم الأقسام: في تاب الفيديو صف «مقاطع فيديو قصيرة» أفقي وبعده
+/// «مقاطع فيديو» قائمة مسطّحة بصور كبيرة؛ وفي تاب المزيكا قائمة
+/// صوت مسطّحة. عرض المجلدات متاح دايماً من الشرائح فوق.
+class _MediaSectionsBody extends ConsumerWidget {
+  const _MediaSectionsBody({required this.kind, required this.showShorts});
+  final KindFilter kind;
+  final bool showShorts;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final lib = ref.watch(libraryProvider);
+    final sort = ref.watch(librarySortProvider);
+    final playCounts = ref.watch(playCountsProvider);
+    final viewMode = ref.watch(libraryViewModeProvider);
+    final s = ref.watch(stringsProvider);
+
+    return lib.when(
+      loading: () => const Center(child: CircularProgressIndicator()),
+      error: (e, _) => Center(child: Text('${s.t('حصل خطأ', 'Error')}: $e')),
+      data: (all) {
+        final filtered = all.where((i) {
+          return switch (kind) {
+            KindFilter.audio => !i.isVideo,
+            KindFilter.video => i.isVideo,
+            _ => true,
+          };
+        }).toList();
+        final items = sortMediaItems(filtered, sort, playCounts: playCounts);
+        if (items.isEmpty) return _emptyMessage(context, s);
+        final shorts = showShorts && kind == KindFilter.video
+            ? shortVideos(all)
+            : const <MediaItem>[];
+        final isVideoTab = kind == KindFilter.video;
+        final grid = viewMode == LibraryViewMode.grid;
+
+        Future<void> play(List<MediaItem> queue, int index) async {
+          await ref.read(playerProvider).playQueue(queue, index);
+          if (queue[index].isVideo && context.mounted) {
+            openFullPlayer(context);
+          }
+        }
+
+        Widget sectionHeader(IconData icon, String title, int count) => Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 8),
+          child: Row(
+            children: [
+              Icon(icon, size: 20, color: const Color(0xFF64B5FF)),
+              const SizedBox(width: 8),
+              Text(
+                '$title  ·  $count',
+                style: const TextStyle(
+                  fontSize: 19,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ],
+          ),
+        );
+
+        return CustomScrollView(
+          slivers: [
+            if (shorts.isNotEmpty) ...[
+              SliverToBoxAdapter(
+                child: sectionHeader(
+                  Icons.bolt_rounded,
+                  s.t('مقاطع فيديو قصيرة', 'Short videos'),
+                  shorts.length,
+                ),
+              ),
+              SliverToBoxAdapter(
+                child: SizedBox(
+                  height: 168,
+                  child: ListView.builder(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    itemCount: shorts.length,
+                    itemBuilder: (context, index) {
+                      final item = shorts[index];
+                      return Padding(
+                        padding: const EdgeInsetsDirectional.only(end: 12),
+                        child: GestureDetector(
+                          onTap: () => play(shorts, index),
+                          child: SizedBox(
+                            width: 168,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                _VideoThumb(item: item, width: 168),
+                                const SizedBox(height: 7),
+                                Text(
+                                  item.name,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                    height: 1.3,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ],
+            SliverToBoxAdapter(
+              child: sectionHeader(
+                isVideoTab ? Icons.videocam_rounded : Icons.music_note_rounded,
+                isVideoTab
+                    ? s.t('مقاطع فيديو', 'Videos')
+                    : s.t('المزيكا', 'Music'),
+                items.length,
+              ),
+            ),
+            if (grid)
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+                sliver: SliverGrid.builder(
+                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 3,
+                    mainAxisSpacing: 16,
+                    crossAxisSpacing: 12,
+                    childAspectRatio: 0.72,
+                  ),
+                  itemCount: items.length,
+                  itemBuilder: (context, index) => _GridTile(
+                    key: ValueKey(items[index].path),
+                    item: items[index],
+                    onTap: () => play(items, index),
+                  ),
+                ),
+              )
+            else
+              SliverList.builder(
+                itemCount: items.length,
+                itemBuilder: (context, index) {
+                  final item = items[index];
+                  return item.isVideo
+                      ? _VideoRow(
+                          key: ValueKey(item.path),
+                          item: item,
+                          onTap: () => play(items, index),
+                        )
+                      : _TrackTile(
+                          key: ValueKey(item.path),
+                          item: item,
+                          onTap: () => play(items, index),
+                        );
+                },
+              ),
+            SliverToBoxAdapter(
+              child: SizedBox(
+                height: 200 + MediaQuery.paddingOf(context).bottom,
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// بلاطة شبكة: صورة كبيرة وشارة مدة وعنوان وقائمة إجراءات.
+class _GridTile extends ConsumerWidget {
+  const _GridTile({super.key, required this.item, required this.onTap});
+  final MediaItem item;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final s = ref.watch(stringsProvider);
+    final active = ref.watch(
+      currentItemProvider.select((v) => v.value?.path == item.path),
+    );
+    return GestureDetector(
+      onTap: onTap,
+      onLongPress: () => _showTrackActions(context, ref, s, item),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(
+            child: LayoutBuilder(
+              builder: (context, bc) => Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (item.isVideo)
+                    _VideoThumb(
+                      item: item,
+                      width: bc.maxWidth,
+                      height: bc.maxHeight,
+                    )
+                  else
+                    Artwork(path: item.path, size: bc.maxWidth, radius: 14),
+                  if (active)
+                    DecoratedBox(
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(14),
+                        color: Colors.black45,
+                      ),
+                      child: const Icon(
+                        Icons.graphic_eq_rounded,
+                        color: Colors.white,
+                        size: 30,
+                      ),
+                    ),
+                  PositionedDirectional(
+                    top: 2,
+                    end: 2,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () => _showTrackActions(context, ref, s, item),
+                      child: Container(
+                        padding: const EdgeInsets.all(4),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.45),
+                          shape: BoxShape.circle,
+                        ),
+                        child: const Icon(
+                          Icons.more_vert_rounded,
+                          size: 16,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 7),
+          Text(
+            item.name,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              height: 1.3,
+              color: active ? const Color(0xFF64B5FF) : context.fg,
+            ),
+          ),
+          Text(
+            [
+              if (item.durationMs != null && item.durationMs! > 0)
+                formatDuration(Duration(milliseconds: item.durationMs!)),
+              formatSize(item.size),
+            ].join(' · '),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 11.5, color: context.fg54),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// صف فيديو بصورة كبيرة 16:9 ومدة وحجم وقائمة إجراءات.
+class _VideoRow extends ConsumerWidget {
+  const _VideoRow({super.key, required this.item, required this.onTap});
+  final MediaItem item;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final s = ref.watch(stringsProvider);
+    final active = ref.watch(
+      currentItemProvider.select((v) => v.value?.path == item.path),
+    );
+    final fav = ref.watch(
+      favoritesProvider.select((f) => f.contains(favKey(item))),
+    );
+    return _FlatRow(
+      active: active,
+      onTap: onTap,
+      onLongPress: () => _showTrackActions(context, ref, s, item),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _VideoThumb(item: item, width: 132),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  item.name,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 15.5,
+                    height: 1.3,
+                    color: active ? const Color(0xFF64B5FF) : context.fg,
+                  ),
+                ),
+                const SizedBox(height: 5),
+                Text(
+                  [
+                    if (item.folder.isNotEmpty) item.folder.split('/').last,
+                    if (item.durationMs != null && item.durationMs! > 0)
+                      formatDuration(Duration(milliseconds: item.durationMs!)),
+                    formatSize(item.size),
+                  ].join(' · '),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12.5, color: context.fg54),
+                ),
+              ],
+            ),
+          ),
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => ref.read(favoritesProvider.notifier).toggle(item),
+            child: Padding(
+              padding: const EdgeInsets.all(6),
+              child: Icon(
+                fav ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+                size: 21,
+                color: fav ? const Color(0xFFFF2D55) : context.fg38,
+              ),
+            ),
+          ),
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => _showTrackActions(context, ref, s, item),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(2, 6, 0, 6),
+              child: Icon(
+                Icons.more_vert_rounded,
+                size: 20,
+                color: context.fg38,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// بحث في المكتبة كلها (صوت وفيديو) بالعنوان أو الفولدر.
+class _SearchPage extends ConsumerStatefulWidget {
+  const _SearchPage();
+
+  @override
+  ConsumerState<_SearchPage> createState() => _SearchPageState();
+}
+
+class _SearchPageState extends ConsumerState<_SearchPage> {
+  String _query = '';
+
+  @override
+  Widget build(BuildContext context) {
+    final s = ref.watch(stringsProvider);
+    final all = ref.watch(libraryProvider).value ?? const <MediaItem>[];
+    final results = searchLibrary(all, _query);
+    return Rtl(
+      child: Scaffold(
+        body: GlassBackground(
+          child: SafeArea(
+            child: Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 10, 16, 8),
+                  child: Row(
+                    children: [
+                      GlassIconButton(
+                        icon: Icons.chevron_left_rounded,
+                        size: 46,
+                        iconSize: 30,
+                        onPressed: () => Navigator.of(context).pop(),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: TextField(
+                          autofocus: true,
+                          onChanged: (v) => setState(() => _query = v),
+                          decoration: InputDecoration(
+                            hintText: s.t(
+                              'ابحث بالاسم أو الفولدر…',
+                              'Search by name or folder…',
+                            ),
+                            prefixIcon: const Icon(Icons.search_rounded),
+                            filled: true,
+                            fillColor: context.fgA(0.08),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(20),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: _query.trim().isEmpty
+                      ? Center(
+                          child: Text(
+                            s.t(
+                              'اكتب اسم أغنية أو فيديو أو فولدر',
+                              'Type a track, video, or folder name',
+                            ),
+                            style: TextStyle(color: context.fg54),
+                          ),
+                        )
+                      : results.isEmpty
+                      ? Center(
+                          child: Text(
+                            s.t(
+                              'مفيش نتائج لـ«$_query»',
+                              'No results for "$_query"',
+                            ),
+                            style: TextStyle(color: context.fg54),
+                          ),
+                        )
+                      : ListView.builder(
+                          padding: EdgeInsets.only(
+                            bottom: 40 + MediaQuery.paddingOf(context).bottom,
+                          ),
+                          itemCount: results.length,
+                          itemBuilder: (context, index) {
+                            final item = results[index];
+                            return _TrackTile(
+                              key: ValueKey(item.path),
+                              item: item,
+                              showTypeBadge: true,
+                              onTap: () async {
+                                await ref
+                                    .read(playerProvider)
+                                    .playQueue(results, index);
+                                if (item.isVideo && context.mounted) {
+                                  openFullPlayer(context);
+                                }
+                              },
+                            );
+                          },
+                        ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// ورقة «اللي اتشغّل مؤخراً».
+void _openHistorySheet(BuildContext context) {
+  showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: Colors.transparent,
+    barrierColor: Colors.black.withValues(alpha: 0.55),
+    builder: (_) => const _HistorySheet(),
+  );
+}
+
+class _HistorySheet extends ConsumerWidget {
+  const _HistorySheet();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final s = ref.watch(stringsProvider);
+    final items = ref.watch(historyItemsProvider);
+    return Rtl(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+        child: Glass(
+          radius: 30,
+          padding: const EdgeInsets.fromLTRB(8, 10, 8, 8),
+          child: SizedBox(
+            height: MediaQuery.sizeOf(context).height * 0.72,
+            child: Column(
+              children: [
+                Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: context.fg38,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.history_rounded,
+                        size: 22,
+                        color: Color(0xFF64B5FF),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          s.t('اللي اتشغّل مؤخراً', 'Recently played'),
+                          style: const TextStyle(
+                            fontSize: 19,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                      if (items.isNotEmpty)
+                        TextButton(
+                          onPressed: () =>
+                              ref.read(historyProvider.notifier).clear(),
+                          child: Text(s.t('مسح السجل', 'Clear')),
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Expanded(
+                  child: items.isEmpty
+                      ? Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(32),
+                            child: Text(
+                              s.t(
+                                'لسه ما شغّلتش حاجة.\nأي أغنية أو فيديو تشغّله هيظهر هنا.',
+                                'Nothing played yet.\nTracks and videos you play will appear here.',
+                              ),
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                height: 1.7,
+                                color: context.fg70,
+                              ),
+                            ),
+                          ),
+                        )
+                      : ListView.builder(
+                          padding: EdgeInsets.only(
+                            bottom: 16 + MediaQuery.paddingOf(context).bottom,
+                          ),
+                          itemCount: items.length,
+                          itemBuilder: (context, index) {
+                            final item = items[index];
+                            return _TrackTile(
+                              key: ValueKey(item.path),
+                              item: item,
+                              showTypeBadge: true,
+                              onTap: () async {
+                                await ref
+                                    .read(playerProvider)
+                                    .playQueue(items, index);
+                                if (item.isVideo && context.mounted) {
+                                  openFullPlayer(context);
+                                }
+                              },
+                            );
+                          },
+                        ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// حوار «تخطيط»: وضع العرض (أقسام/قائمة/شبكة) + الترتيب والاتجاه.
+/// الاختيار بيتحفظ عند «تأكيد» بس، و«إلغاء» بيسيب كل حاجة زي ما هي.
+void _openLayoutDialog(BuildContext context) {
+  showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: Colors.transparent,
+    barrierColor: Colors.black.withValues(alpha: 0.55),
+    builder: (_) => const _LayoutDialog(),
+  );
+}
+
+class _LayoutDialog extends ConsumerStatefulWidget {
+  const _LayoutDialog();
+
+  @override
+  ConsumerState<_LayoutDialog> createState() => _LayoutDialogState();
+}
+
+class _LayoutDialogState extends ConsumerState<_LayoutDialog> {
+  late LibraryViewMode _mode;
+  late LibrarySort _sort;
+
+  @override
+  void initState() {
+    super.initState();
+    final current = ref.read(libraryViewModeProvider);
+    // الحوار فيه أوضاع الأقسام/القائمة/الشبكة؛ المجلدات من الشرائح.
+    _mode = current == LibraryViewMode.folders
+        ? LibraryViewMode.sections
+        : current;
+    _sort = ref.read(librarySortProvider);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = ref.watch(stringsProvider);
+    const accent = Color(0xFF0A84FF);
+    final layouts = [
+      (
+        LibraryViewMode.sections,
+        s.t('أقسام', 'Sections'),
+        Icons.dashboard_rounded,
+      ),
+      (LibraryViewMode.list, s.t('قائمة', 'List'), Icons.view_list_rounded),
+      (LibraryViewMode.grid, s.t('شبكة', 'Grid'), Icons.grid_view_rounded),
+    ];
+    final sorts = [
+      (LibrarySortField.date, s.t('التاريخ', 'Date'), Icons.schedule_rounded),
+      (
+        LibrarySortField.name,
+        s.t('الاسم', 'Name'),
+        Icons.sort_by_alpha_rounded,
+      ),
+      (
+        LibrarySortField.duration,
+        s.t('المدة', 'Duration'),
+        Icons.timer_rounded,
+      ),
+      (LibrarySortField.size, s.t('الحجم', 'Size'), Icons.storage_rounded),
+      (
+        LibrarySortField.playCount,
+        s.t('مرات التشغيل', 'Play count'),
+        Icons.play_circle_outline_rounded,
+      ),
+    ];
+
+    Widget optionRow({
+      required bool selected,
+      required IconData icon,
+      required String label,
+      required VoidCallback onTap,
+    }) {
+      return GestureDetector(
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          margin: const EdgeInsets.only(bottom: 8),
+          decoration: BoxDecoration(
+            color: selected
+                ? accent.withValues(alpha: 0.18)
+                : context.fgA(0.06),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(
+              color: selected ? accent : context.fgA(0.10),
+              width: selected ? 1.4 : 0.5,
+            ),
+          ),
+          child: Row(
+            children: [
+              Icon(icon, size: 21, color: selected ? accent : context.fg70),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 15.5,
+                    fontWeight: FontWeight.w700,
+                    color: selected ? accent : context.fg,
+                  ),
+                ),
+              ),
+              if (selected)
+                const Icon(Icons.check_circle_rounded, color: accent, size: 21),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Rtl(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+        child: Glass(
+          radius: 30,
+          padding: const EdgeInsets.fromLTRB(18, 12, 18, 16),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(
+                  child: Container(
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: context.fg38,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  s.t('تخطيط', 'Layout'),
+                  style: const TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    for (final (value, label, icon) in layouts) ...[
+                      Expanded(
+                        child: GestureDetector(
+                          onTap: () => setState(() => _mode = value),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(vertical: 14),
+                            decoration: BoxDecoration(
+                              color: _mode == value
+                                  ? accent.withValues(alpha: 0.18)
+                                  : context.fgA(0.06),
+                              borderRadius: BorderRadius.circular(18),
+                              border: Border.all(
+                                color: _mode == value
+                                    ? accent
+                                    : context.fgA(0.10),
+                                width: _mode == value ? 1.4 : 0.5,
+                              ),
+                            ),
+                            child: Column(
+                              children: [
+                                Icon(
+                                  icon,
+                                  size: 26,
+                                  color: _mode == value ? accent : context.fg70,
+                                ),
+                                const SizedBox(height: 6),
+                                Text(
+                                  label,
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                    color: _mode == value ? accent : context.fg,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (value != layouts.last.$1) const SizedBox(width: 10),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 20),
+                Text(
+                  s.t('ترتيب', 'Sort'),
+                  style: const TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                for (final (field, label, icon) in sorts)
+                  optionRow(
+                    selected: _sort.field == field,
+                    icon: icon,
+                    label: label,
+                    onTap: () =>
+                        setState(() => _sort = _sort.copyWith(field: field)),
+                  ),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Expanded(
+                      child: optionRow(
+                        selected: _sort.ascending,
+                        icon: Icons.arrow_upward_rounded,
+                        label: s.t('تصاعدي', 'Ascending'),
+                        onTap: () => setState(
+                          () => _sort = _sort.copyWith(ascending: true),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: optionRow(
+                        selected: !_sort.ascending,
+                        icon: Icons.arrow_downward_rounded,
+                        label: s.t('تنازلي', 'Descending'),
+                        onTap: () => setState(
+                          () => _sort = _sort.copyWith(ascending: false),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton(
+                        onPressed: () async {
+                          await ref
+                              .read(libraryViewModeProvider.notifier)
+                              .set(_mode);
+                          await ref
+                              .read(librarySortProvider.notifier)
+                              .set(_sort);
+                          if (context.mounted) Navigator.of(context).pop();
+                        },
+                        style: FilledButton.styleFrom(
+                          backgroundColor: accent,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(18),
+                          ),
+                        ),
+                        child: Text(
+                          s.t('تأكيد', 'Confirm'),
+                          style: const TextStyle(fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: () => Navigator.of(context).pop(),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(18),
+                          ),
+                        ),
+                        child: Text(s.t('إلغاء', 'Cancel')),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }

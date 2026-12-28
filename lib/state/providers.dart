@@ -17,6 +17,9 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../models/media_item.dart';
+import '../services/device_media.dart';
+
+export '../services/device_media.dart' show MediaPermissionStatus;
 import '../services/importer.dart' as importer;
 import '../services/importer.dart' show ImportResult;
 import '../services/library_scanner.dart';
@@ -32,8 +35,20 @@ class LibraryNotifier extends AsyncNotifier<List<MediaItem>> {
   @override
   Future<List<MediaItem>> build() => _scan();
 
-  Future<List<MediaItem>> _scan() async =>
-      compute(scanDirectory, await libraryRootPath());
+  /// مسح المكتبة: ملفات فولدر التطبيق (من القرص، في isolate) +
+  /// ملفات الجهاز المكتشفة تلقائياً من MediaStore لو الإذن ممنوح،
+  /// مدموجين من غير تكرار. من غير إذن، مكتبة التطبيق بتشتغل عادي
+  /// وبطاقة الشرح في الواجهة بتعرض طلب الإذن. التحديث (refresh)
+  /// بيعيد الاستعلامين، فالملفات الجديدة على الجهاز بتظهر.
+  Future<List<MediaItem>> _scan() async {
+    final appItems = await compute(scanDirectory, await libraryRootPath());
+    final permission = await DeviceMedia.checkPermission();
+    ref.read(mediaPermissionProvider.notifier).setStatus(permission);
+    if (!permission.anyGranted) return appItems;
+    final deviceItems = await DeviceMedia.scanDeviceMedia(permission);
+    if (deviceItems.isEmpty) return appItems;
+    return mergeLibraryItems(appItems, deviceItems);
+  }
 
   Future<void> refresh() async {
     state = const AsyncLoading();
@@ -91,19 +106,30 @@ class LibraryNotifier extends AsyncNotifier<List<MediaItem>> {
   }
 
   /// يحذف ملف نهائياً من الجهاز ويحدّث الحالة والمفضلة والمشغّل فوراً.
-  Future<void> deleteItem(MediaItem item) async {
+  /// ملفات الجهاز (MediaStore) حذفها بطلب نظامي بيأكده المستخدم؛
+  /// بيرجع false لو الحذف ما تمش (رفض التأكيد أو خطأ) وساعتها
+  /// الحالة ما بتتلمسش.
+  Future<bool> deleteItem(MediaItem item) async {
+    if (item.fromDevice) {
+      final ok = await DeviceMedia.deleteDeviceMedia(item);
+      if (!ok) return false;
+    } else {
+      try {
+        final f = File(item.path);
+        if (await f.exists()) await f.delete();
+      } on FileSystemException {
+        return false;
+      }
+    }
     await ref.read(playerProvider).onFileDeleted(item.path);
     await ref.read(favoritesProvider.notifier).removeKey(favKey(item));
-    final f = File(item.path);
-    if (await f.exists()) {
-      await f.delete();
-    }
     final cur = state.value;
     if (cur != null) {
       state = AsyncData(cur.where((x) => x.path != item.path).toList());
     } else {
       await refresh();
     }
+    return true;
   }
 
   /// ينقل ملف أو مجموعة ملفات إلى فولدر آخر ('' = المجلد الرئيسي).
@@ -117,6 +143,9 @@ class LibraryNotifier extends AsyncNotifier<List<MediaItem>> {
     final updatedByOldPath = <String, MediaItem>{};
 
     for (final item in items) {
+      // ملفات الجهاز برّه فولدر التطبيق: نقلها من جوّه التطبيق مش
+      // متاح في التخزين المقيّد، فبنتخطاها بدل نسخ+حذف يسيب نسختين.
+      if (item.fromDevice) continue;
       if (item.folder == destRelFolder) continue;
       final src = File(item.path);
       if (!await src.exists()) continue;
@@ -215,6 +244,36 @@ Future<List<String>> listLibraryFolders() async {
   }
   return out.toList()..sort(naturalCompare);
 }
+
+// ───────────────────── إذن ملفات الجهاز ─────────────────────
+
+/// حالة إذن الوصول لملفات الجهاز (صوت/فيديو). بتتحدّث مع كل مسح
+/// مكتبة، وبطاقة الشرح في الواجهة بتظهر بس لما الحالة معروفة وفيه
+/// نوع لسه مش مأذون. الإذن ما بيوقفش التطبيق أبداً: من غيره مكتبة
+/// التطبيق (المستورد والمنزّل) بتشتغل عادي.
+class MediaPermissionNotifier extends Notifier<MediaPermissionStatus> {
+  @override
+  MediaPermissionStatus build() => MediaPermissionStatus.unknown;
+
+  void setStatus(MediaPermissionStatus status) {
+    if (state != status) state = status;
+  }
+
+  /// المستخدم داس «اسمح» في بطاقة الشرح: حوار نظام، وبعده إعادة
+  /// مسح فالملفات تظهر فوراً لو وافق.
+  Future<void> request() async {
+    final status = await DeviceMedia.requestPermission();
+    setStatus(status);
+    await ref.read(libraryProvider.notifier).refresh();
+  }
+
+  Future<void> openSettings() => DeviceMedia.openAppSettings();
+}
+
+final mediaPermissionProvider =
+    NotifierProvider<MediaPermissionNotifier, MediaPermissionStatus>(
+      MediaPermissionNotifier.new,
+    );
 
 // ───────────────────────── اللغة ─────────────────────────
 
@@ -508,8 +567,11 @@ final sectionsProvider = Provider<AsyncValue<List<MediaSection>>>((ref) {
 
 /// مفتاح ثابت للملف (الفولدر النسبي + اسم الملف) عشان المفضلة تفضل صح
 /// حتى لو مسار الـ Documents على الجهاز اتغيّر بعد تحديث التطبيق.
-String favKey(MediaItem i) =>
-    p.posix.join(i.folder.replaceAll('\\', '/'), p.basename(i.path));
+String favKey(MediaItem i) => i.fromDevice
+    // ملف جهاز: المسار الكامل هو المفتاح، عشان نسخة منقولة لفولدر
+    // التطبيق بنفس الاسم والفولدر ما تشاركش نفس المفضلة.
+    ? 'device:${i.path}'
+    : p.posix.join(i.folder.replaceAll('\\', '/'), p.basename(i.path));
 
 class FavoritesNotifier extends Notifier<Set<String>> {
   @override
@@ -578,6 +640,247 @@ final favoriteItemsProvider = Provider<AsyncValue<List<MediaItem>>>((ref) {
   );
 });
 
+// ───────────────────── سجل التشغيل (مؤخراً) ─────────────────────
+
+/// آخر ملفات اتشغّلت (لحد ٥٠)، محفوظة بمساراتها ووقتها. العرض
+/// بيطابقها بعناصر المكتبة الحالية، فاللي اتحذف بيختفي بهدوء.
+class HistoryEntry {
+  const HistoryEntry({required this.path, required this.at, this.count = 1});
+  final String path;
+  final DateTime at;
+
+  /// مرات التشغيل الفعلية للملف ده (بيزيد لما التراك يبدأ).
+  final int count;
+}
+
+class HistoryNotifier extends Notifier<List<HistoryEntry>> {
+  @override
+  List<HistoryEntry> build() {
+    _load();
+    return const [];
+  }
+
+  Future<File> _file() async => _prefFile('history.json');
+
+  Future<void> _load() async {
+    try {
+      final f = await _file();
+      if (!await f.exists()) return;
+      final list = jsonDecode(await f.readAsString()) as List;
+      final loaded = <HistoryEntry>[
+        for (final e in list)
+          if (e is Map && e['path'] is String)
+            HistoryEntry(
+              path: e['path'] as String,
+              at: DateTime.fromMillisecondsSinceEpoch(
+                (e['at'] as num?)?.toInt() ?? 0,
+              ),
+              count: (e['count'] as num?)?.toInt() ?? 1,
+            ),
+      ];
+      // اللي اتسجل قبل ما التحميل يخلص بيبقى في الأول، وعدّاداته
+      // بتتجمع مع المحفوظة.
+      final byPath = {for (final e in loaded) e.path: e};
+      final merged = <HistoryEntry>[
+        for (final e in state)
+          HistoryEntry(
+            path: e.path,
+            at: e.at,
+            count: e.count + (byPath.remove(e.path)?.count ?? 0),
+          ),
+        ...byPath.values,
+      ];
+      state = merged.take(50).toList();
+    } catch (_) {}
+  }
+
+  /// تراك بدأ يتشغّل فعلاً: بيطلع أول السجل وعدّاد مرات تشغيله بيزيد.
+  void record(MediaItem item) {
+    final prev = state.where((e) => e.path == item.path).firstOrNull;
+    state = [
+      HistoryEntry(
+        path: item.path,
+        at: DateTime.now(),
+        count: (prev?.count ?? 0) + 1,
+      ),
+      ...state.where((e) => e.path != item.path),
+    ].take(50).toList();
+    _save();
+  }
+
+  Future<void> _save() async {
+    try {
+      await (await _file()).writeAsString(
+        jsonEncode([
+          for (final e in state)
+            {
+              'path': e.path,
+              'at': e.at.millisecondsSinceEpoch,
+              'count': e.count,
+            },
+        ]),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> clear() async {
+    state = const [];
+    await _save();
+  }
+}
+
+final historyProvider = NotifierProvider<HistoryNotifier, List<HistoryEntry>>(
+  HistoryNotifier.new,
+);
+
+/// عناصر السجل اللي لسه موجودة في المكتبة، الأحدث الأول.
+final historyItemsProvider = Provider<List<MediaItem>>((ref) {
+  final history = ref.watch(historyProvider);
+  final all = ref.watch(libraryProvider).value ?? const <MediaItem>[];
+  final byPath = {for (final i in all) i.path: i};
+  return [
+    for (final e in history)
+      if (byPath[e.path] != null) byPath[e.path]!,
+  ];
+});
+
+/// مرات تشغيل كل ملف (لفرز «مرات التشغيل»).
+final playCountsProvider = Provider<Map<String, int>>((ref) {
+  return {for (final e in ref.watch(historyProvider)) e.path: e.count};
+});
+
+// ───────────────────── وضع عرض المكتبة ─────────────────────
+
+/// الكل (أقسام: قصيرة + قائمة) / المجلدات / قائمة مسطّحة.
+/// بيتحفظ بين التشغيلات، والافتراضي «الكل».
+enum LibraryViewMode { sections, folders, list, grid }
+
+class LibraryViewModeNotifier extends Notifier<LibraryViewMode> {
+  @override
+  LibraryViewMode build() {
+    _load();
+    return LibraryViewMode.sections;
+  }
+
+  Future<void> _load() async {
+    try {
+      final f = await _prefFile('view_mode.txt');
+      if (await f.exists()) {
+        state = switch ((await f.readAsString()).trim()) {
+          'folders' => LibraryViewMode.folders,
+          'list' => LibraryViewMode.list,
+          'grid' => LibraryViewMode.grid,
+          _ => LibraryViewMode.sections,
+        };
+      }
+    } catch (_) {}
+  }
+
+  Future<void> set(LibraryViewMode mode) async {
+    state = mode;
+    try {
+      await (await _prefFile('view_mode.txt')).writeAsString(mode.name);
+    } catch (_) {}
+  }
+}
+
+final libraryViewModeProvider =
+    NotifierProvider<LibraryViewModeNotifier, LibraryViewMode>(
+      LibraryViewModeNotifier.new,
+    );
+
+/// حقل ترتيب القوائم المسطّحة/الأقسام/الشبكة. ترتيب المجلدات
+/// اليدوي جوّه عرض المجلدات ليه الأسبقية وما بيتأثرش بده.
+enum LibrarySortField { date, name, duration, size, playCount }
+
+class LibrarySort {
+  const LibrarySort({
+    this.field = LibrarySortField.date,
+    this.ascending = false,
+  });
+  final LibrarySortField field;
+  final bool ascending;
+
+  LibrarySort copyWith({LibrarySortField? field, bool? ascending}) =>
+      LibrarySort(
+        field: field ?? this.field,
+        ascending: ascending ?? this.ascending,
+      );
+
+  @override
+  bool operator ==(Object other) =>
+      other is LibrarySort &&
+      other.field == field &&
+      other.ascending == ascending;
+
+  @override
+  int get hashCode => Object.hash(field, ascending);
+}
+
+/// ترتيب عام (مش لكل تاب) بيتحفظ بين التشغيلات. الافتراضي: التاريخ
+/// تنازلي (الأحدث الأول).
+class LibrarySortNotifier extends Notifier<LibrarySort> {
+  @override
+  LibrarySort build() {
+    _load();
+    return const LibrarySort();
+  }
+
+  Future<void> _load() async {
+    try {
+      final f = await _prefFile('sort.txt');
+      if (!await f.exists()) return;
+      final parts = (await f.readAsString()).trim().split(':');
+      state = LibrarySort(
+        field: LibrarySortField.values.firstWhere(
+          (v) => v.name == parts.first,
+          orElse: () => LibrarySortField.date,
+        ),
+        ascending: parts.length > 1 && parts[1] == 'asc',
+      );
+    } catch (_) {}
+  }
+
+  Future<void> set(LibrarySort sort) async {
+    state = sort;
+    try {
+      await (await _prefFile(
+        'sort.txt',
+      )).writeAsString('${sort.field.name}:${sort.ascending ? 'asc' : 'desc'}');
+    } catch (_) {}
+  }
+}
+
+final librarySortProvider = NotifierProvider<LibrarySortNotifier, LibrarySort>(
+  LibrarySortNotifier.new,
+);
+
+/// ترتيب عناصر المكتبة حسب الحقل والاتجاه، والتعادل بيتحسم بالاسم.
+/// المدة المجهولة بتتعامل كصفر.
+List<MediaItem> sortMediaItems(
+  List<MediaItem> items,
+  LibrarySort sort, {
+  Map<String, int> playCounts = const {},
+}) {
+  int compare(MediaItem a, MediaItem b) {
+    final c = switch (sort.field) {
+      LibrarySortField.date => a.modified.compareTo(b.modified),
+      LibrarySortField.name => naturalCompare(a.name, b.name),
+      LibrarySortField.duration => (a.durationMs ?? 0).compareTo(
+        b.durationMs ?? 0,
+      ),
+      LibrarySortField.size => a.size.compareTo(b.size),
+      LibrarySortField.playCount => (playCounts[a.path] ?? 0).compareTo(
+        playCounts[b.path] ?? 0,
+      ),
+    };
+    if (c != 0) return sort.ascending ? c : -c;
+    return naturalCompare(a.name, b.name);
+  }
+
+  return [...items]..sort(compare);
+}
+
 // ───────────────────────── المشغّل ─────────────────────────
 
 class PlayerController {
@@ -585,7 +888,14 @@ class PlayerController {
     player = Player();
     video = VideoController(player);
     // بنحفظ مكان التشغيل عشان نكمّل منه بعد ما التطبيق يتقفل
-    player.stream.playlist.listen((_) => saveState());
+    player.stream.playlist.listen((pl) {
+      saveState();
+      final cur = itemFor(pl);
+      if (cur != null && cur.path != _lastHistoryPath) {
+        _lastHistoryPath = cur.path;
+        onTrackStarted?.call(cur);
+      }
+    });
     player.stream.playing.listen((playing) {
       saveState();
       _ticker?.cancel();
@@ -600,11 +910,16 @@ class PlayerController {
 
   Timer? _ticker;
   String? _lastKey;
+  String? _lastHistoryPath;
+
+  /// بيتنادى لما تراك جديد يبدأ (لسجل «اللي اتشغّل مؤخراً»).
+  void Function(MediaItem item)? onTrackStarted;
   bool _restored = false;
 
   /// مفتاح ثابت للأغنية: مسار التطبيق على iOS بيتغيّر مع كل تثبيت، فبنستخدم
   /// الفولدر + اسم الملف بدل المسار الكامل.
-  String _key(MediaItem t) => p.join(t.folder, p.basename(t.path));
+  String _key(MediaItem t) =>
+      t.fromDevice ? 'device:${t.path}' : p.join(t.folder, p.basename(t.path));
 
   Future<void> saveState() async {
     final cur = itemFor(player.state.playlist);
@@ -682,6 +997,91 @@ class PlayerController {
     await player.open(
       Playlist([for (final i in items) Media(i.path)], index: index),
     );
+  }
+
+  /// ترتيب قائمة التشغيل الفعلي عند المشغّل (بيشمل تأثير الـ shuffle)،
+  /// مترجم لعناصر مكتبة. دي القايمة اللي ورقة «التشغيل الحالي» بتعرضها.
+  List<MediaItem> get queueEntries =>
+      queueEntriesFor(queue, player.state.playlist.medias.map((m) => m.uri));
+
+  int get currentQueueIndex => player.state.playlist.index;
+
+  /// قفز لعنصر في قائمة التشغيل وتشغيله.
+  Future<void> jumpToQueueIndex(int index) async {
+    if (index < 0 || index >= queueEntries.length) return;
+    await player.jump(index);
+    await player.play();
+    await saveState();
+  }
+
+  /// إعادة ترتيب قائمة التشغيل بالسحب؛ ترتيب التشغيل بيتبع الجديد.
+  Future<void> reorderQueue(int oldIndex, int newIndex) async {
+    final entries = queueEntries;
+    final reordered = reorderQueueEntries(entries, oldIndex, newIndex);
+    if (reordered == null) return;
+    final target = newIndex > oldIndex ? newIndex - 1 : newIndex;
+    await player.move(oldIndex, target);
+    queue = reordered;
+    await saveState();
+  }
+
+  /// إزالة عنصر من قائمة التشغيل من غير ما التشغيل الحالي يقف، إلا
+  /// لو العنصر الحالي نفسه اتشال: بنتقدم للي بعده (أو اللي قبله لو
+  /// آخر واحد)، ولو القايمة فضيت التشغيل بيقف خالص.
+  Future<void> removeQueueIndex(int index) async {
+    final entries = queueEntries;
+    if (index < 0 || index >= entries.length) return;
+    if (entries.length == 1) {
+      await stopAndClear();
+      return;
+    }
+    final current = currentQueueIndex;
+    if (index == current) {
+      // اتقدم الأول عشان الحذف ما يوقفش التشغيل فجأة.
+      await player.jump(index < entries.length - 1 ? index + 1 : index - 1);
+      await player.play();
+    }
+    await player.remove(index);
+    queue = [...entries]..removeAt(index);
+    await saveState();
+  }
+
+  /// إضافة ملف لآخر قائمة التشغيل (أو بدء تشغيله لو مفيش قايمة).
+  Future<void> addToQueue(MediaItem item) async {
+    if (queue.isEmpty) {
+      await playQueue([item], 0);
+      return;
+    }
+    queue = [...queue, item];
+    await player.add(Media(item.path));
+    await saveState();
+  }
+
+  /// «شغّل التالي»: إدخال الملف بعد العنصر الحالي مباشرة.
+  Future<void> playNext(MediaItem item) async {
+    if (queue.isEmpty) {
+      await playQueue([item], 0);
+      return;
+    }
+    final entries = queueEntries;
+    final insertAt = (currentQueueIndex + 1).clamp(0, entries.length);
+    await player.add(Media(item.path));
+    if (insertAt < entries.length) {
+      await player.move(entries.length, insertAt);
+    }
+    queue = [...entries]..insert(insertAt, item);
+    await saveState();
+  }
+
+  /// تبديل وضع التكرار: مقفول ← الكل ← واحد.
+  Future<PlaylistMode> cycleRepeat() async {
+    final next = switch (player.state.playlistMode) {
+      PlaylistMode.none => PlaylistMode.loop,
+      PlaylistMode.loop => PlaylistMode.single,
+      PlaylistMode.single => PlaylistMode.none,
+    };
+    await player.setPlaylistMode(next);
+    return next;
   }
 
   /// يوقف التشغيل تماماً ويمسح التراك الحالي ليختفي شريط التشغيل المصغّر.
@@ -782,9 +1182,80 @@ class PlayerController {
 
 final playerProvider = Provider<PlayerController>((ref) {
   final c = PlayerController();
+  c.onTrackStarted = (item) => ref.read(historyProvider.notifier).record(item);
   ref.onDispose(c.dispose);
   return c;
 });
+
+/// ترتيب قائمة التشغيل الفعلي: بنطابق روابط المشغّل بعناصر المكتبة
+/// بالمسار (مع استهلاك التكرارات) عشان الـ shuffle يبان زي ما هو.
+List<MediaItem> queueEntriesFor(List<MediaItem> queue, Iterable<String> uris) {
+  final pool = [...queue];
+  final out = <MediaItem>[];
+  for (final uri in uris) {
+    var idx = pool.indexWhere((t) => t.path == uri);
+    if (idx < 0) {
+      final decoded = Uri.decodeFull(uri);
+      idx = pool.indexWhere(
+        (t) => t.path == decoded || Uri.file(t.path).toString() == uri,
+      );
+    }
+    if (idx >= 0) out.add(pool.removeAt(idx));
+  }
+  // أي عناصر لسه ما ظهرتش في روابط المشغّل (حالة انتقالية) بتفضل
+  // في الآخر بدل ما تختفي من الورقة.
+  out.addAll(pool);
+  return out;
+}
+
+/// إعادة ترتيب بمعنى ReorderableListView (newIndex بعد الإزالة).
+/// بيرجع null لو الترتيب ما اتغيّرش أو الأرقام برّه النطاق.
+List<MediaItem>? reorderQueueEntries(
+  List<MediaItem> entries,
+  int oldIndex,
+  int newIndex,
+) {
+  if (oldIndex < 0 || oldIndex >= entries.length) return null;
+  var target = newIndex;
+  if (target > oldIndex) target -= 1;
+  if (target < 0 || target >= entries.length || target == oldIndex) {
+    return null;
+  }
+  final out = [...entries];
+  out.insert(target, out.removeAt(oldIndex));
+  return out;
+}
+
+/// فيديوهات قصيرة: لحد ٣ دقائق، الأحدث الأول. المدة لازم تكون
+/// معروفة (من MediaStore) عشان ما نخمّنش.
+List<MediaItem> shortVideos(List<MediaItem> all) {
+  final shorts =
+      all
+          .where(
+            (i) =>
+                i.isVideo &&
+                i.durationMs != null &&
+                i.durationMs! > 0 &&
+                i.durationMs! <= 3 * 60 * 1000,
+          )
+          .toList()
+        ..sort((a, b) => b.modified.compareTo(a.modified));
+  return shorts;
+}
+
+/// بحث في المكتبة بالعنوان أو الفولدر، صوت وفيديو مع بعض.
+List<MediaItem> searchLibrary(List<MediaItem> all, String query) {
+  final q = query.trim().toLowerCase();
+  if (q.isEmpty) return const [];
+  return all
+      .where(
+        (i) =>
+            i.name.toLowerCase().contains(q) ||
+            i.folder.toLowerCase().contains(q),
+      )
+      .toList()
+    ..sort((a, b) => naturalCompare(a.name, b.name));
+}
 
 // الـ streams بتاعة media_kit مش بتعيد آخر قيمة، فبنبدأ كل provider بالحالة الحالية
 // (وإلا الوقت والمدة بيفضلوا 00:00 لو الصفحة اتفتحت بعد ما القيمة اتبعتت).
@@ -798,6 +1269,18 @@ final shuffleProvider = StreamProvider<bool>((ref) async* {
   final pl = ref.watch(playerProvider).player;
   yield pl.state.shuffle;
   yield* pl.stream.shuffle;
+});
+
+final playlistProvider = StreamProvider<Playlist>((ref) async* {
+  final pl = ref.watch(playerProvider).player;
+  yield pl.state.playlist;
+  yield* pl.stream.playlist;
+});
+
+final repeatModeProvider = StreamProvider<PlaylistMode>((ref) async* {
+  final pl = ref.watch(playerProvider).player;
+  yield pl.state.playlistMode;
+  yield* pl.stream.playlistMode;
 });
 
 final playingProvider = StreamProvider<bool>((ref) async* {
