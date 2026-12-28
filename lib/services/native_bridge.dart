@@ -18,6 +18,62 @@ class NativeBridge {
 
   static const _channel = MethodChannel('dev.ahmed.shaghal/native');
   final _appLinks = AppLinks();
+
+  /// أحداث PiP من النيتف (الصفحة الكاملة بتسجل نفسها هنا عشان
+  /// القناة ليها handler واحد بس).
+  void Function(bool inPip)? onPipModeChanged;
+  void Function(String action)? onPipAction;
+
+  Future<bool> pipSupported() async {
+    try {
+      return await _channel.invokeMethod<bool>('pipSupported') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> enterPip({required int aspectW, required int aspectH}) async {
+    try {
+      return await _channel.invokeMethod<bool>('enterPip', {
+            'aspectW': aspectW,
+            'aspectH': aspectH,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> setPipState({
+    required bool playing,
+    required bool isVideo,
+    required int aspectW,
+    required int aspectH,
+  }) async {
+    try {
+      await _channel.invokeMethod('setPipState', {
+        'playing': playing,
+        'isVideo': isVideo,
+        'aspectW': aspectW,
+        'aspectH': aspectH,
+      });
+    } catch (_) {}
+  }
+
+  Future<double> getBrightness() async {
+    try {
+      return await _channel.invokeMethod<double>('getBrightness') ?? 0.5;
+    } catch (_) {
+      return 0.5;
+    }
+  }
+
+  Future<void> setBrightness(double value) async {
+    try {
+      await _channel.invokeMethod('setBrightness', {'value': value});
+    } catch (_) {}
+  }
+
   StreamSubscription<Uri>? _linkSub;
   bool _initialized = false;
 
@@ -50,6 +106,11 @@ class NativeBridge {
               .toList();
           if (urls.isNotEmpty) onSharedUrls(urls);
         }
+      } else if (call.method == 'onPipModeChanged') {
+        onPipModeChanged?.call(call.arguments == true);
+      } else if (call.method == 'onPipAction') {
+        final arg = call.arguments;
+        if (arg is String) onPipAction?.call(arg);
       } else if (call.method == 'onSharedUrl') {
         final arg = call.arguments;
         if (arg is String && arg.trim().isNotEmpty) {

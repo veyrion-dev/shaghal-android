@@ -130,7 +130,57 @@ class _FixedKind extends KindFilterNotifier {
   KindFilter build() => kind;
 }
 
+class _FakeStream implements PlayerStream {
+  @override
+  Stream<int?> get width => Stream.value(1920);
+  @override
+  Stream<int?> get height => Stream.value(1080);
+  @override
+  Stream<bool> get playing => Stream.value(true);
+  @override
+  Stream<List<String>> get subtitle => Stream.value(const []);
+  @override
+  dynamic noSuchMethod(Invocation invocation) => Stream.value(null);
+}
+
+class _FakePlayerState implements PlayerState {
+  @override
+  bool get playing => true;
+  @override
+  Duration get position => const Duration(minutes: 10);
+  @override
+  Duration get duration => const Duration(minutes: 23, seconds: 40);
+  @override
+  double get volume => 80;
+  @override
+  int? get width => 1920;
+  @override
+  int? get height => 1080;
+  @override
+  List<String> get subtitle => const [];
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
 class _FakePlayer implements Player {
+  @override
+  PlayerStream get stream => _FakeStream();
+  @override
+  PlayerState get state => _FakePlayerState();
+  @override
+  PlatformPlayer? get platform => null;
+  @override
+  Future<void> seek(Duration position) async {}
+  @override
+  Future<void> setVolume(double volume) async {}
+  @override
+  Future<void> setRate(double rate) async {}
+  @override
+  Future<void> playOrPause() async {}
+  @override
+  Future<void> next() async {}
+  @override
+  Future<void> previous() async {}
   @override
   dynamic noSuchMethod(Invocation invocation) {
     // Tear-offs used by the mini/full player (playOrPause, next, ...)
@@ -139,6 +189,15 @@ class _FakePlayer implements Player {
 }
 
 class _FakeVideoController implements VideoController {
+  @override
+  Player get player => _FakePlayer();
+  @override
+  ValueNotifier<int?> get id => ValueNotifier<int?>(null);
+  @override
+  ValueNotifier<Rect?> get rect => ValueNotifier<Rect?>(null);
+  @override
+  ValueNotifier<PlatformVideoController?> get notifier =>
+      ValueNotifier<PlatformVideoController?>(null);
   @override
   dynamic noSuchMethod(Invocation invocation) => null;
 }
@@ -155,8 +214,32 @@ class _FakeController implements PlayerController {
   @override
   int get currentQueueIndex => 0;
   @override
+  bool get hasNextInQueue => true;
+  @override
+  MediaItem? get nextInQueue => _demoItems[7];
+  @override
   dynamic noSuchMethod(Invocation invocation) => null;
 }
+
+class _FixedProgress extends ProgressNotifier {
+  _FixedProgress(this.entries);
+  final Map<String, ProgressEntry> entries;
+  @override
+  Map<String, ProgressEntry> build() => entries;
+}
+
+ProgressEntry _progress(
+  MediaItem item, {
+  required double fraction,
+  bool watched = false,
+}) => ProgressEntry(
+  key: favKey(item),
+  path: item.path,
+  positionMs: ((item.durationMs ?? 0) * fraction).round(),
+  durationMs: item.durationMs ?? 0,
+  updatedAt: DateTime(2026, 12, 28),
+  watched: watched,
+);
 
 Widget _app({
   required bool arabic,
@@ -168,6 +251,10 @@ Widget _app({
     video: true,
   ),
   LibraryViewMode viewMode = LibraryViewMode.sections,
+  Map<String, ProgressEntry> progress = const {},
+  Duration position = const Duration(minutes: 1, seconds: 23),
+  Duration duration = const Duration(minutes: 4, seconds: 5),
+  PlaylistMode repeat = PlaylistMode.loop,
 }) {
   return ProviderScope(
     overrides: [
@@ -185,17 +272,14 @@ Widget _app({
         (ref) =>
             Stream.value(Playlist([for (final i in _demoItems) Media(i.path)])),
       ),
-      repeatModeProvider.overrideWith((ref) => Stream.value(PlaylistMode.loop)),
+      repeatModeProvider.overrideWith((ref) => Stream.value(repeat)),
+      progressProvider.overrideWith(() => _FixedProgress(progress)),
       playerProvider.overrideWithValue(_FakeController()),
       currentItemProvider.overrideWith((ref) => Stream.value(current)),
       playingProvider.overrideWith((ref) => Stream.value(true)),
       shuffleProvider.overrideWith((ref) => Stream.value(false)),
-      positionProvider.overrideWith(
-        (ref) => Stream.value(const Duration(minutes: 1, seconds: 23)),
-      ),
-      durationProvider.overrideWith(
-        (ref) => Stream.value(const Duration(minutes: 4, seconds: 5)),
-      ),
+      positionProvider.overrideWith((ref) => Stream.value(position)),
+      durationProvider.overrideWith((ref) => Stream.value(duration)),
       thumbProvider.overrideWith((ref, path) async => null),
     ],
     child: MaterialApp(
@@ -427,5 +511,82 @@ void main() {
         viewMode: LibraryViewMode.grid,
       ),
     );
+  });
+
+  testWidgets('continue watching ar', (tester) async {
+    await _shot(
+      tester,
+      '20-continue-ar',
+      _app(
+        arabic: true,
+        kind: KindFilter.video,
+        progress: {
+          favKey(_demoItems[10]): _progress(_demoItems[10], fraction: 0.45),
+          favKey(_demoItems[6]): _progress(_demoItems[6], fraction: 0.2),
+        },
+      ),
+    );
+  });
+
+  testWidgets('watched badges ar', (tester) async {
+    await _shot(
+      tester,
+      '23-watched-ar',
+      _app(
+        arabic: true,
+        kind: KindFilter.video,
+        progress: {
+          favKey(_demoItems[6]): _progress(
+            _demoItems[6],
+            fraction: 1,
+            watched: true,
+          ),
+          favKey(_demoItems[7]): _progress(
+            _demoItems[7],
+            fraction: 0.99,
+            watched: true,
+          ),
+        },
+      ),
+    );
+  });
+
+  testWidgets('autoplay countdown ar', (tester) async {
+    await _shot(
+      tester,
+      '21-countdown-ar',
+      _app(
+        arabic: true,
+        home: const FullPlayerPage(),
+        current: _demoItems[10],
+        position: const Duration(minutes: 23, seconds: 37),
+        duration: const Duration(minutes: 23, seconds: 40),
+        repeat: PlaylistMode.none,
+      ),
+    );
+  });
+
+  testWidgets('gesture seek indicator ar', (tester) async {
+    TestGesture? gesture;
+    await _shot(
+      tester,
+      '22-gesture-ar',
+      _app(
+        arabic: true,
+        home: const FullPlayerPage(),
+        current: _demoItems[10],
+        position: const Duration(minutes: 10),
+        duration: const Duration(minutes: 23, seconds: 40),
+        repeat: PlaylistMode.none,
+      ),
+      interact: (tester) async {
+        gesture = await tester.startGesture(const Offset(110, 340));
+        await gesture!.moveBy(const Offset(60, 0));
+        await tester.pump(const Duration(milliseconds: 100));
+        await gesture!.moveBy(const Offset(90, 0));
+        await tester.pump(const Duration(milliseconds: 100));
+      },
+    );
+    await gesture?.up();
   });
 }

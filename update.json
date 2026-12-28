@@ -1,6 +1,6 @@
 {
   "_comment": "Template only — CI regenerates this file with real sizes/hashes at release time (tools/make_update_manifest.py) and publishes it as the update.json release asset. The app reads https://github.com/veyrion-dev/shaghal-android/releases/latest/download/update.json.",
-  "versionName": "1.1.0",
+  "versionName": "1.2.0",
   "package": "dev.ahmed.shaghal",
   "minSupportedVersionCode": 0,
   "releaseNotes": {
@@ -9,31 +9,31 @@
   },
   "abis": {
     "arm64-v8a": {
-      "versionCode": 2001,
+      "versionCode": 2003,
       "fullApk": {
-        "url": "https://github.com/veyrion-dev/shaghal-android/releases/download/v1.1.0-build.1/shaghal-v1.1.0-arm64-v8a.apk",
+        "url": "https://github.com/veyrion-dev/shaghal-android/releases/download/v1.2.0-build.1/shaghal-v1.2.0-arm64-v8a.apk",
         "size": 1,
         "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
       },
       "patch": {
-        "url": "https://github.com/veyrion-dev/shaghal-android/releases/download/v1.1.0-build.1/shaghal-v1.1.0-arm64-v8a.patch",
+        "url": "https://github.com/veyrion-dev/shaghal-android/releases/download/v1.2.0-build.1/shaghal-v1.2.0-arm64-v8a.patch",
         "size": 1,
         "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
       },
       "patchFromVersionCode": 2000
     },
     "armeabi-v7a": {
-      "versionCode": 1001,
+      "versionCode": 1003,
       "fullApk": {
-        "url": "https://github.com/veyrion-dev/shaghal-android/releases/download/v1.1.0-build.1/shaghal-v1.1.0-armeabi-v7a.apk",
+        "url": "https://github.com/veyrion-dev/shaghal-android/releases/download/v1.2.0-build.1/shaghal-v1.2.0-armeabi-v7a.apk",
         "size": 1,
         "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
       }
     },
     "x86_64": {
-      "versionCode": 4001,
+      "versionCode": 4003,
       "fullApk": {
-        "url": "https://github.com/veyrion-dev/shaghal-android/releases/download/v1.1.0-build.1/shaghal-v1.1.0-x86_64.apk",
+        "url": "https://github.com/veyrion-dev/shaghal-android/releases/download/v1.2.0-build.1/shaghal-v1.2.0-x86_64.apk",
         "size": 1,
         "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
       }

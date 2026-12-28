@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -5,6 +7,7 @@ import 'package:media_kit/media_kit.dart' show PlaylistMode;
 import 'package:media_kit_video/media_kit_video.dart';
 
 import '../models/media_item.dart';
+import '../services/native_bridge.dart';
 import '../state/providers.dart';
 import 'artwork.dart';
 import 'glass.dart';
@@ -160,6 +163,294 @@ class _FullPlayerPageState extends ConsumerState<FullPlayerPage> {
   bool _fill = false;
   BoxFit get _fit => _fill ? BoxFit.cover : BoxFit.contain;
 
+  bool _controlsVisible = true;
+  Timer? _hideTimer;
+  bool _inPip = false;
+  bool _pipSupported = false;
+  String? _lastPipState;
+
+  // حالة الإيماءات والمؤشر المؤقت.
+  String? _indicatorText;
+  IconData? _indicatorIcon;
+  Timer? _indicatorTimer;
+  Offset? _panStart;
+  String? _panMode; // seek | brightness | volume
+  Duration _panStartPos = Duration.zero;
+  Duration _panSeekDelta = Duration.zero;
+  double _panStartLevel = 0.5;
+  double _brightness = 0.5;
+  bool _longPressRate = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final bridge = NativeBridge.instance;
+    bridge.onPipModeChanged = (inPip) {
+      if (mounted) setState(() => _inPip = inPip);
+    };
+    bridge.onPipAction = (action) {
+      final ctrl = ref.read(playerProvider);
+      if (action.endsWith('PIP_PLAY_PAUSE')) {
+        ctrl.player.playOrPause();
+      } else if (action.endsWith('PIP_NEXT')) {
+        ctrl.player.next();
+      }
+    };
+    bridge.pipSupported().then((v) {
+      if (mounted) setState(() => _pipSupported = v);
+    });
+    bridge.getBrightness().then((v) => _brightness = v);
+    _armHideTimer();
+  }
+
+  @override
+  void dispose() {
+    _hideTimer?.cancel();
+    _indicatorTimer?.cancel();
+    final bridge = NativeBridge.instance;
+    bridge.onPipModeChanged = null;
+    bridge.onPipAction = null;
+    bridge.setPipState(playing: false, isVideo: false, aspectW: 16, aspectH: 9);
+    bridge.setBrightness(-1);
+    super.dispose();
+  }
+
+  void _armHideTimer() {
+    _hideTimer?.cancel();
+    _hideTimer = Timer(const Duration(seconds: 4), () {
+      if (!mounted) return;
+      final playing = ref.read(playingProvider).value ?? false;
+      final item = ref.read(currentItemProvider).value;
+      if (playing && (item?.isVideo ?? false)) {
+        setState(() => _controlsVisible = false);
+      }
+    });
+  }
+
+  void _showControls() {
+    if (!_controlsVisible) setState(() => _controlsVisible = true);
+    _armHideTimer();
+  }
+
+  void _toggleControls() {
+    setState(() => _controlsVisible = !_controlsVisible);
+    if (_controlsVisible) _armHideTimer();
+  }
+
+  void _showIndicator(IconData icon, String text, {bool sticky = false}) {
+    _indicatorTimer?.cancel();
+    setState(() {
+      _indicatorIcon = icon;
+      _indicatorText = text;
+    });
+    if (!sticky) {
+      _indicatorTimer = Timer(const Duration(milliseconds: 900), () {
+        if (mounted) setState(() => _indicatorText = null);
+      });
+    }
+  }
+
+  void _hideIndicator() {
+    _indicatorTimer?.cancel();
+    if (mounted) setState(() => _indicatorText = null);
+  }
+
+  (int, int) _aspect(PlayerController ctrl) {
+    try {
+      final w = ctrl.player.state.width;
+      final h = ctrl.player.state.height;
+      if (w != null && h != null && w > 0 && h > 0) return (w, h);
+    } catch (_) {}
+    return (16, 9);
+  }
+
+  void _pushPipState(PlayerController ctrl, MediaItem? item, bool playing) {
+    final (w, h) = _aspect(ctrl);
+    final key = '$playing|${item?.isVideo}|$w|$h|${item?.path}';
+    if (key == _lastPipState) return;
+    _lastPipState = key;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      NativeBridge.instance.setPipState(
+        playing: playing,
+        isVideo: item?.isVideo ?? false,
+        aspectW: w,
+        aspectH: h,
+      );
+    });
+  }
+
+  /// طبقة الإيماءات فوق الفيديو/الغلاف وتحت التحكم، فالأزرار وشريط
+  /// التقدم ما بيتصارعوش معاها. الشمال/اليمين فيزيائي دايماً.
+  Widget _gestureLayer(PlayerController ctrl, Widget child) {
+    final gesturesOn = ref.watch(playerGesturesProvider);
+    return LayoutBuilder(
+      builder: (context, bc) {
+        final width = bc.maxWidth;
+        final height = bc.maxHeight;
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: _toggleControls,
+          onDoubleTapDown: gesturesOn
+              ? (d) => _doubleTapAt = d.localPosition
+              : null,
+          onDoubleTap: gesturesOn
+              ? () {
+                  final right = (_doubleTapAt?.dx ?? 0) > width / 2;
+                  final delta = Duration(seconds: right ? 10 : -10);
+                  ctrl.player.seek(ctrl.player.state.position + delta);
+                  _showIndicator(
+                    right ? Icons.forward_10_rounded : Icons.replay_10_rounded,
+                    right ? '+10s' : '-10s',
+                  );
+                  _showControls();
+                }
+              : null,
+          onLongPressStart: gesturesOn
+              ? (_) {
+                  _longPressRate = true;
+                  ctrl.player.setRate(2.0);
+                  _showIndicator(
+                    Icons.fast_forward_rounded,
+                    '2x',
+                    sticky: true,
+                  );
+                }
+              : null,
+          onLongPressEnd: gesturesOn
+              ? (_) {
+                  if (_longPressRate) {
+                    _longPressRate = false;
+                    ctrl.player.setRate(_rates[_rateIndex]);
+                    _hideIndicator();
+                  }
+                }
+              : null,
+          onPanStart: gesturesOn
+              ? (d) {
+                  _panStart = d.localPosition;
+                  _panMode = null;
+                  _panStartPos = ctrl.player.state.position;
+                  _panSeekDelta = Duration.zero;
+                }
+              : null,
+          onPanUpdate: gesturesOn
+              ? (d) {
+                  final start = _panStart;
+                  if (start == null) return;
+                  final dx = d.localPosition.dx - start.dx;
+                  final dy = d.localPosition.dy - start.dy;
+                  if (_panMode == null) {
+                    if (dx.abs() < 14 && dy.abs() < 14) return;
+                    if (dx.abs() >= dy.abs()) {
+                      _panMode = 'seek';
+                    } else {
+                      _panMode = start.dx < width / 2 ? 'brightness' : 'volume';
+                      _panStartLevel = _panMode == 'brightness'
+                          ? _brightness
+                          : (ctrl.player.state.volume / 100).clamp(0.0, 1.0);
+                    }
+                  }
+                  if (_panMode == 'seek') {
+                    _panSeekDelta = gestureSeekDelta(dx, width);
+                    final target = _panStartPos + _panSeekDelta;
+                    final sign = _panSeekDelta.isNegative ? '-' : '+';
+                    _showIndicator(
+                      _panSeekDelta.isNegative
+                          ? Icons.fast_rewind_rounded
+                          : Icons.fast_forward_rounded,
+                      '$sign${formatDuration(_panSeekDelta.abs())} · '
+                      '${formatDuration(target < Duration.zero ? Duration.zero : target)}',
+                      sticky: true,
+                    );
+                  } else {
+                    final level = gestureLevel(_panStartLevel, dy, height);
+                    if (_panMode == 'brightness') {
+                      _brightness = level;
+                      NativeBridge.instance.setBrightness(level);
+                      _showIndicator(
+                        Icons.brightness_6_rounded,
+                        '${(level * 100).round()}%',
+                        sticky: true,
+                      );
+                    } else {
+                      ctrl.player.setVolume(level * 100);
+                      _showIndicator(
+                        level == 0
+                            ? Icons.volume_off_rounded
+                            : Icons.volume_up_rounded,
+                        '${(level * 100).round()}%',
+                        sticky: true,
+                      );
+                    }
+                  }
+                }
+              : null,
+          onPanEnd: gesturesOn
+              ? (_) {
+                  if (_panMode == 'seek' && _panSeekDelta != Duration.zero) {
+                    ctrl.player.seek(_panStartPos + _panSeekDelta);
+                  }
+                  _panStart = null;
+                  _panMode = null;
+                  _hideIndicator();
+                  _showControls();
+                }
+              : null,
+          onPanCancel: gesturesOn
+              ? () {
+                  _panStart = null;
+                  _panMode = null;
+                  _hideIndicator();
+                }
+              : null,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              child,
+              if (_indicatorText != null)
+                Center(
+                  child: IgnorePointer(
+                    child: Glass(
+                      radius: 24,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 20,
+                        vertical: 12,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(_indicatorIcon, size: 26),
+                          const SizedBox(width: 10),
+                          Directionality(
+                            textDirection: TextDirection.ltr,
+                            child: Text(
+                              _indicatorText!,
+                              style: const TextStyle(
+                                fontSize: 17,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Offset? _doubleTapAt;
+
+  Widget _fadeControls(Widget child) => AnimatedOpacity(
+    opacity: _controlsVisible ? 1 : 0,
+    duration: const Duration(milliseconds: 220),
+    child: IgnorePointer(ignoring: !_controlsVisible, child: child),
+  );
+
   @override
   Widget build(BuildContext context) {
     final ctrl = ref.watch(playerProvider);
@@ -173,6 +464,19 @@ class _FullPlayerPageState extends ConsumerState<FullPlayerPage> {
     final isVideo = item?.isVideo ?? false;
     final landscape =
         MediaQuery.orientationOf(context) == Orientation.landscape;
+    _pushPipState(ctrl, item, playing);
+
+    // في وضع PiP: الفيديو بس، من غير أي تحكم (النظام بيحط أزراره).
+    if (_inPip && isVideo) {
+      return Scaffold(
+        backgroundColor: Colors.black,
+        body: Video(
+          controller: ctrl.video,
+          controls: NoVideoControls,
+          fit: _fit,
+        ),
+      );
+    }
 
     // أفقي + فيديو: الفيديو يملأ الشاشة كلها والتحكم طبقة فوقه
     // مستقيمة. قبل كده التخطيط العمودي كان بيتلف زي ما هو، فالفيديو
@@ -184,34 +488,40 @@ class _FullPlayerPageState extends ConsumerState<FullPlayerPage> {
           body: Stack(
             fit: StackFit.expand,
             children: [
-              Video(
-                controller: ctrl.video,
-                controls: NoVideoControls,
-                fit: _fit,
-              ),
-              SafeArea(
-                child: Column(
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-                      child: _topBar(context, s, item, isFav),
-                    ),
-                    const Spacer(),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-                      child: _controls(
-                        context,
-                        s,
-                        ctrl,
-                        playing: playing,
-                        shuffle: shuffle,
-                        isVideo: true,
-                        compact: true,
-                      ),
-                    ),
-                  ],
+              _gestureLayer(
+                ctrl,
+                Video(
+                  controller: ctrl.video,
+                  controls: NoVideoControls,
+                  fit: _fit,
                 ),
               ),
+              SafeArea(
+                child: _fadeControls(
+                  Column(
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                        child: _topBar(context, s, item, isFav),
+                      ),
+                      const Spacer(),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                        child: _controls(
+                          context,
+                          s,
+                          ctrl,
+                          playing: playing,
+                          shuffle: shuffle,
+                          isVideo: true,
+                          compact: true,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const _AutoplayCountdown(),
             ],
           ),
         ),
@@ -220,25 +530,30 @@ class _FullPlayerPageState extends ConsumerState<FullPlayerPage> {
 
     return Rtl(
       child: Scaffold(
-        body: GlassBackground(
-          child: SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                children: [
-                  _topBar(context, s, item, isFav),
-                  const SizedBox(height: 16),
-                  Expanded(
-                    child: isVideo
-                        ? ClipRRect(
-                            borderRadius: BorderRadius.circular(24),
-                            child: Video(
-                              controller: ctrl.video,
-                              controls: NoVideoControls,
-                              fit: _fit,
-                            ),
-                          )
-                        : (item == null
+        body: Stack(
+          fit: StackFit.expand,
+          children: [
+            GlassBackground(
+              child: SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    children: [
+                      _fadeControls(_topBar(context, s, item, isFav)),
+                      const SizedBox(height: 16),
+                      Expanded(
+                        child: _gestureLayer(
+                          ctrl,
+                          isVideo
+                              ? ClipRRect(
+                                  borderRadius: BorderRadius.circular(24),
+                                  child: Video(
+                                    controller: ctrl.video,
+                                    controls: NoVideoControls,
+                                    fit: _fit,
+                                  ),
+                                )
+                              : item == null
                               ? const SizedBox.shrink()
                               : Center(
                                   child: ConstrainedBox(
@@ -272,22 +587,28 @@ class _FullPlayerPageState extends ConsumerState<FullPlayerPage> {
                                       ),
                                     ),
                                   ),
-                                )),
+                                ),
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      _fadeControls(
+                        _controls(
+                          context,
+                          s,
+                          ctrl,
+                          playing: playing,
+                          shuffle: shuffle,
+                          isVideo: isVideo,
+                          compact: false,
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(height: 16),
-                  _controls(
-                    context,
-                    s,
-                    ctrl,
-                    playing: playing,
-                    shuffle: shuffle,
-                    isVideo: isVideo,
-                    compact: false,
-                  ),
-                ],
+                ),
               ),
             ),
-          ),
+            const _AutoplayCountdown(),
+          ],
         ),
       ),
     );
@@ -393,8 +714,11 @@ class _FullPlayerPageState extends ConsumerState<FullPlayerPage> {
             ],
           ),
           SizedBox(height: compact ? 10 : 16),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
+          Wrap(
+            alignment: WrapAlignment.center,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 14,
+            runSpacing: 10,
             children: [
               GlassIconButton(
                 icon: Icons.shuffle_rounded,
@@ -403,14 +727,12 @@ class _FullPlayerPageState extends ConsumerState<FullPlayerPage> {
                 tint: shuffle ? const Color(0xFF0A84FF) : null,
                 onPressed: () => ctrl.player.setShuffle(!shuffle),
               ),
-              const SizedBox(width: 14),
               GlassIconButton(
                 icon: Icons.queue_music_rounded,
                 size: 46,
                 iconSize: 24,
                 onPressed: () => openQueueSheet(context),
               ),
-              const SizedBox(width: 14),
               GestureDetector(
                 onTap: () {
                   setState(() => _rateIndex = (_rateIndex + 1) % _rates.length);
@@ -433,7 +755,21 @@ class _FullPlayerPageState extends ConsumerState<FullPlayerPage> {
                 ),
               ),
               if (isVideo) ...[
-                const SizedBox(width: 14),
+                GlassIconButton(
+                  icon: Icons.picture_in_picture_alt_rounded,
+                  size: 46,
+                  iconSize: 24,
+                  tint: _pipSupported ? null : context.fg38,
+                  onPressed: _pipSupported
+                      ? () {
+                          final (w, h) = _aspect(ctrl);
+                          NativeBridge.instance.enterPip(
+                            aspectW: w,
+                            aspectH: h,
+                          );
+                        }
+                      : () {},
+                ),
                 GestureDetector(
                   onTap: () => setState(() => _fill = !_fill),
                   child: Glass(
@@ -458,6 +794,99 @@ class _FullPlayerPageState extends ConsumerState<FullPlayerPage> {
             ],
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// عدّاد الحلقة اللي بعدها: بيظهر في آخر ٥ ثواني من الفيديو لو في
+/// عنصر تالي والإعداد شغّال ومفيش تكرار. الإلغاء بيمنع التقدّم
+/// التلقائي، و«شغّل دلوقتي» بيقفز فوراً.
+class _AutoplayCountdown extends ConsumerStatefulWidget {
+  const _AutoplayCountdown();
+
+  @override
+  ConsumerState<_AutoplayCountdown> createState() => _AutoplayCountdownState();
+}
+
+class _AutoplayCountdownState extends ConsumerState<_AutoplayCountdown> {
+  String? _cancelledKey;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = ref.watch(stringsProvider);
+    final ctrl = ref.watch(playerProvider);
+    final item = ref.watch(currentItemProvider).value;
+    final pos = ref.watch(positionProvider).value ?? Duration.zero;
+    final dur = ref.watch(durationProvider).value ?? Duration.zero;
+    final enabled = ref.watch(autoplayNextProvider);
+    final repeat = ref.watch(repeatModeProvider).value ?? PlaylistMode.none;
+    final next = ctrl.nextInQueue;
+    final show = shouldShowAutoplayCountdown(
+      enabled: enabled,
+      isVideo: item?.isVideo ?? false,
+      hasNext: next != null,
+      repeatActive: repeat != PlaylistMode.none,
+      position: pos,
+      duration: dur,
+      cancelled: item != null && _cancelledKey == favKey(item),
+    );
+    if (!show || item == null || next == null) {
+      return const SizedBox.shrink();
+    }
+    final remaining = (dur - pos).inSeconds + 1;
+    final landscape =
+        MediaQuery.orientationOf(context) == Orientation.landscape;
+    return PositionedDirectional(
+      end: 16,
+      bottom: landscape ? 150 : 330,
+      child: Glass(
+        radius: 24,
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+        child: SizedBox(
+          width: 270,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                s.t(
+                  'الحلقة اللي بعدها بعد $remaining ثواني',
+                  'Next episode in ${remaining}s',
+                ),
+                style: const TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                next.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 13, color: context.fg70),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  TextButton(
+                    onPressed: () {
+                      ctrl.cancelAutoplayNext();
+                      setState(() => _cancelledKey = favKey(item));
+                    },
+                    child: Text(s.t('إلغاء', 'Cancel')),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    onPressed: () => ctrl.player.next(),
+                    child: Text(s.t('شغّل دلوقتي', 'Play now')),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

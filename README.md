@@ -45,6 +45,17 @@ installer's confirmation.
 - **Background playback.** Foreground media service with notification,
   lock-screen and headset controls, shuffle, 0.5x–2.0x speed, ±10s skip,
   queue playback, and position/track resume across restarts.
+- **Continue watching, next-episode countdown, gestures & PiP.**
+  Playback position is saved per file: a «Continue watching» row (poster,
+  progress bar, time left) resumes exactly where you stopped, watched
+  episodes (≥95%) get a ✓ badge and folders show unwatched counts. In
+  the last 5 seconds a countdown offers the next episode (cancel or play
+  now; toggle in Settings → Playback). Full-player gestures: horizontal
+  drag seeks, vertical drags set brightness (left) and volume (right),
+  double-tap skips ±10s, long-press plays at 2x while held, tap toggles
+  controls. Videos enter picture-in-picture from the player button or
+  automatically when you leave the app while one is playing, with
+  play/pause and next actions in the PiP window.
 - **Automatic device discovery.** With your permission (asked in-app,
   never at launch), Shaghal finds the audio and video already on your
   phone via MediaStore and splits them strictly by type: the Video tab

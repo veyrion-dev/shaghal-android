@@ -2,9 +2,18 @@ package dev.ahmed.shaghal
 
 import android.Manifest
 import android.app.Activity
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
 import android.content.ContentUris
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.drawable.Icon
+import android.util.Rational
 import android.media.MediaMetadataRetriever
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
@@ -60,9 +69,137 @@ class MainActivity : AudioServiceActivity() {
     private var permissionResult: MethodChannel.Result? = null
     private var deleteResult: MethodChannel.Result? = null
 
+    // PiP state pushed from Dart (setPipState): only a playing video
+    // auto-enters picture-in-picture when the user leaves the app.
+    private var pipPlaying = false
+    private var pipIsVideo = false
+    private var pipAspectW = 16
+    private var pipAspectH = 9
+    private var pipReceiver: BroadcastReceiver? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         collectSharedUrls(intent)
+        registerPipReceiver()
+    }
+
+    override fun onDestroy() {
+        pipReceiver?.let {
+            try { unregisterReceiver(it) } catch (_: Exception) {}
+        }
+        pipReceiver = null
+        super.onDestroy()
+    }
+
+    private fun registerPipReceiver() {
+        if (Build.VERSION.SDK_INT < 26) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val action = intent?.action ?: return
+                nativeChannel?.invokeMethod("onPipAction", action)
+            }
+        }
+        pipReceiver = receiver
+        val filter = IntentFilter().apply {
+            addAction(ACTION_PIP_PLAY_PAUSE)
+            addAction(ACTION_PIP_NEXT)
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(receiver, filter)
+        }
+    }
+
+    private fun pipSupported(): Boolean =
+        Build.VERSION.SDK_INT >= 26 &&
+            packageManager.hasSystemFeature(
+                PackageManager.FEATURE_PICTURE_IN_PICTURE
+            )
+
+    private fun pipParams(): PictureInPictureParams? {
+        if (Build.VERSION.SDK_INT < 26) return null
+        // Android requires the aspect ratio within [1/2.39, 2.39].
+        val ratio = (pipAspectW.toFloat() / pipAspectH.coerceAtLeast(1))
+            .coerceIn(0.42f, 2.39f)
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational((ratio * 1000).toInt(), 1000))
+        if (Build.VERSION.SDK_INT >= 31) {
+            builder.setAutoEnterEnabled(pipIsVideo && pipPlaying)
+            builder.setSeamlessResizeEnabled(true)
+        }
+        builder.setActions(pipActions())
+        return builder.build()
+    }
+
+    private fun pipActions(): List<RemoteAction> {
+        if (Build.VERSION.SDK_INT < 26) return emptyList()
+        fun action(
+            iconRes: Int, title: String, actionName: String, code: Int,
+        ): RemoteAction {
+            val intent = Intent(actionName).setPackage(packageName)
+            val pending = PendingIntent.getBroadcast(
+                this, code, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or
+                    PendingIntent.FLAG_IMMUTABLE,
+            )
+            return RemoteAction(
+                Icon.createWithResource(this, iconRes), title, title, pending,
+            )
+        }
+        return listOf(
+            action(
+                if (pipPlaying) android.R.drawable.ic_media_pause
+                else android.R.drawable.ic_media_play,
+                if (pipPlaying) "Pause" else "Play",
+                ACTION_PIP_PLAY_PAUSE, 7101,
+            ),
+            action(
+                android.R.drawable.ic_media_next, "Next",
+                ACTION_PIP_NEXT, 7102,
+            ),
+        )
+    }
+
+    private fun refreshPipParams() {
+        if (!pipSupported()) return
+        try {
+            pipParams()?.let { setPictureInPictureParams(it) }
+        } catch (_: Exception) {
+            // Params can be rejected mid-transition; PiP entry retries.
+        }
+    }
+
+    private fun enterPip(): Boolean {
+        if (!pipSupported()) return false
+        return try {
+            val params = pipParams() ?: return false
+            enterPictureInPictureMode(params)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // API 31+ auto-enters via setAutoEnterEnabled; older versions
+        // enter here when a video is playing.
+        if (Build.VERSION.SDK_INT < 31 && pipIsVideo && pipPlaying) {
+            enterPip()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(
+            isInPictureInPictureMode, newConfig,
+        )
+        nativeChannel?.invokeMethod(
+            "onPipModeChanged", isInPictureInPictureMode,
+        )
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -218,6 +355,40 @@ class MainActivity : AudioServiceActivity() {
                                 }
                             }
                         }
+                    }
+                    "pipSupported" -> result.success(pipSupported())
+                    "enterPip" -> {
+                        pipAspectW = call.argument<Int>("aspectW") ?: 16
+                        pipAspectH = call.argument<Int>("aspectH") ?: 9
+                        result.success(enterPip())
+                    }
+                    "setPipState" -> {
+                        pipPlaying = call.argument<Boolean>("playing") ?: false
+                        pipIsVideo = call.argument<Boolean>("isVideo") ?: false
+                        pipAspectW = call.argument<Int>("aspectW") ?: pipAspectW
+                        pipAspectH = call.argument<Int>("aspectH") ?: pipAspectH
+                        refreshPipParams()
+                        result.success(null)
+                    }
+                    "getBrightness" -> {
+                        val attr = window.attributes.screenBrightness
+                        val value = if (attr >= 0f) attr else try {
+                            Settings.System.getInt(
+                                contentResolver,
+                                Settings.System.SCREEN_BRIGHTNESS,
+                            ) / 255f
+                        } catch (_: Exception) {
+                            0.5f
+                        }
+                        result.success(value.toDouble())
+                    }
+                    "setBrightness" -> {
+                        val value = call.argument<Double>("value") ?: -1.0
+                        val attrs = window.attributes
+                        attrs.screenBrightness = if (value < 0) -1f
+                            else value.toFloat().coerceIn(0.01f, 1f)
+                        window.attributes = attrs
+                        result.success(null)
                     }
                     "deleteMedia" -> {
                         val id = call.argument<Number>("id")?.toLong()
@@ -758,5 +929,8 @@ class MainActivity : AudioServiceActivity() {
         private const val REQ_DELETE_MEDIA = 7003
         // Frames at or below this mean luminance count as black intro.
         private const val BLACK_LUMINANCE = 10.0
+        private const val ACTION_PIP_PLAY_PAUSE =
+            "dev.ahmed.shaghal.PIP_PLAY_PAUSE"
+        private const val ACTION_PIP_NEXT = "dev.ahmed.shaghal.PIP_NEXT"
     }
 }

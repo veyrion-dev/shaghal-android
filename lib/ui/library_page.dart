@@ -1186,10 +1186,13 @@ Future<void> _createNewFolderDialog(
 }
 
 class _FolderEntry {
-  const _FolderEntry(this.name, this.path, this.count);
+  const _FolderEntry(this.name, this.path, this.count, [this.unwatched = 0]);
   final String name;
   final String path;
   final int count;
+
+  /// فيديوهات لسه ما اتشافتش جوّه الفولدر (بما فيها الفرعية).
+  final int unwatched;
 }
 
 Widget _emptyMessage(BuildContext context, S s, {bool insideFolder = false}) =>
@@ -1314,6 +1317,7 @@ class _FolderBodyState extends ConsumerState<_FolderBody> {
     final folderIcons = ref.watch(folderIconsProvider);
     final order = ref.watch(manualOrderProvider);
     final kind = ref.watch(kindFilterProvider);
+    final progress = ref.watch(progressProvider);
     final s = ref.watch(stringsProvider);
     final cur = ref.watch(currentItemProvider).value;
 
@@ -1356,6 +1360,10 @@ class _FolderBodyState extends ConsumerState<_FolderBody> {
               parts[target.length],
               fp,
               (old?.count ?? 0) + 1,
+              (old?.unwatched ?? 0) +
+                  (i.isVideo && !(progress[favKey(i)]?.watched ?? false)
+                      ? 1
+                      : 0),
             );
           }
         }
@@ -1485,6 +1493,11 @@ class _FolderBodyState extends ConsumerState<_FolderBody> {
                     imagePath: folderIcons.imagePathFor(row.path),
                     subtitle: row.count == 0
                         ? s.t('فولدر فارغ', 'Empty folder')
+                        : row.unwatched > 0 && kind == KindFilter.video
+                        ? s.t(
+                            '${row.count} ملف · ${row.unwatched} لسه ما اتشافش',
+                            '${row.count} files · ${row.unwatched} unwatched',
+                          )
                         : s.t('${row.count} ملف', '${row.count} files'),
                     onTap: () => Navigator.of(context).push(
                       MaterialPageRoute<void>(
@@ -2640,6 +2653,37 @@ Future<void> _showTrackActions(
                     ),
                     onTap: () => Navigator.of(ctx).pop('queue'),
                   ),
+                  if (item.isVideo) ...[
+                    ListTile(
+                      leading: Icon(
+                        ref.read(progressProvider.notifier).isWatched(item)
+                            ? Icons.visibility_off_rounded
+                            : Icons.check_circle_rounded,
+                      ),
+                      title: Text(
+                        ref.read(progressProvider.notifier).isWatched(item)
+                            ? s.t('علّم كغير مشاهَد', 'Mark as unwatched')
+                            : s.t('علّم كاتشاف', 'Mark as watched'),
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      onTap: () => Navigator.of(ctx).pop('watched'),
+                    ),
+                    ListTile(
+                      leading: const Icon(Icons.restart_alt_rounded),
+                      title: Text(
+                        s.t(
+                          'ابدأ من الأول وشيل من أكمل المشاهدة',
+                          'Restart and remove from Continue watching',
+                        ),
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      onTap: () => Navigator.of(ctx).pop('restart'),
+                    ),
+                  ],
                   ListTile(
                     leading: const Icon(Icons.drive_file_move_rounded),
                     title: Text(s.t('نقل إلى فولدر آخر', 'Move to folder')),
@@ -2700,6 +2744,11 @@ Future<void> _showTrackActions(
         ),
       );
     }
+  } else if (act == 'watched') {
+    final notifier = ref.read(progressProvider.notifier);
+    notifier.setWatched(item, !notifier.isWatched(item));
+  } else if (act == 'restart') {
+    ref.read(progressProvider.notifier).restart(item);
   } else if (act == 'move') {
     await _moveItemsToFolder(context, ref, s, [item]);
   } else if (act == 'multi') {
@@ -3148,6 +3197,11 @@ class _TrackTile extends ConsumerWidget {
                         color: Colors.white,
                       ),
                     ),
+                  PositionedDirectional(
+                    top: 3,
+                    start: 3,
+                    child: _WatchedBadge(item: item),
+                  ),
                 ],
               ),
             ),
@@ -3234,11 +3288,14 @@ class _FavoritesBody extends ConsumerWidget {
     final fav = ref.watch(favoriteItemsProvider);
     final s = ref.watch(stringsProvider);
 
+    final hasContinue = ref.watch(
+      continueWatchingProvider.select((v) => v.isNotEmpty),
+    );
     return fav.when(
       loading: () => const Center(child: CircularProgressIndicator()),
       error: (e, _) => Center(child: Text('${s.t('حصل خطأ', 'Error')}: $e')),
       data: (items) {
-        if (items.isEmpty) {
+        if (items.isEmpty && !hasContinue) {
           return Center(
             child: Padding(
               padding: const EdgeInsets.all(32),
@@ -3301,7 +3358,7 @@ class _FavoritesBody extends ConsumerWidget {
           items.where((i) => i.isVideo).toList(),
         );
 
-        return ListView.builder(
+        final list = ListView.builder(
           padding: EdgeInsets.fromLTRB(
             0,
             4,
@@ -3352,6 +3409,13 @@ class _FavoritesBody extends ConsumerWidget {
               },
             );
           },
+        );
+        if (!hasContinue) return list;
+        return Column(
+          children: [
+            const _ContinueWatchingRow(),
+            Expanded(child: list),
+          ],
         );
       },
     );
@@ -3496,6 +3560,45 @@ class _NavRow extends StatelessWidget {
   }
 }
 
+class _SwitchRow extends StatelessWidget {
+  const _SwitchRow({
+    required this.icon,
+    required this.label,
+    required this.value,
+    required this.onChanged,
+  });
+  final IconData icon;
+  final String label;
+  final bool value;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 52,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: Row(
+          children: [
+            Icon(icon, size: 22, color: context.fg),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Text(
+                label,
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+            Switch(value: value, onChanged: onChanged),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _SettingsBody extends ConsumerWidget {
   const _SettingsBody();
 
@@ -3596,6 +3699,27 @@ class _SettingsBody extends ConsumerWidget {
               onTap: () => ref
                   .read(glassStyleProvider.notifier)
                   .set(LiquidGlassStyle.regular),
+            ),
+          ],
+        ),
+        _SettingsGroup(
+          title: s.t('التشغيل', 'Playback'),
+          children: [
+            _SwitchRow(
+              icon: Icons.skip_next_rounded,
+              label: s.t(
+                'تشغيل الحلقة اللي بعدها تلقائياً',
+                'Autoplay next episode',
+              ),
+              value: ref.watch(autoplayNextProvider),
+              onChanged: (v) => ref.read(autoplayNextProvider.notifier).set(v),
+            ),
+            _SwitchRow(
+              icon: Icons.gesture_rounded,
+              label: s.t('إيماءات المشغّل', 'Player gestures'),
+              value: ref.watch(playerGesturesProvider),
+              onChanged: (v) =>
+                  ref.read(playerGesturesProvider.notifier).set(v),
             ),
           ],
         ),
@@ -4621,6 +4745,121 @@ class _VideoThumb extends ConsumerWidget {
   }
 }
 
+/// صف «أكمل المشاهدة»: فيديوهات وقفت في نصها، بشريط تقدم والوقت
+/// المتبقي. دوس يكمل من مكان ما وقفت، وضغطة مطولة للإجراءات
+/// (اتشاف / ابدأ من الأول / شيل من الصف).
+class _ContinueWatchingRow extends ConsumerWidget {
+  const _ContinueWatchingRow();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final s = ref.watch(stringsProvider);
+    final entries = ref.watch(continueWatchingProvider);
+    if (entries.isEmpty) return const SizedBox.shrink();
+
+    Future<void> play(int index) async {
+      final queue = [for (final e in entries) e.$1];
+      await ref.read(playerProvider).playQueue(queue, index);
+      if (context.mounted) openFullPlayer(context);
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 8),
+          child: Row(
+            children: [
+              const Icon(
+                Icons.play_circle_outline_rounded,
+                size: 20,
+                color: Color(0xFF64B5FF),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                '${s.t('أكمل المشاهدة', 'Continue watching')}  ·  ${entries.length}',
+                style: const TextStyle(
+                  fontSize: 19,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ],
+          ),
+        ),
+        SizedBox(
+          height: 196,
+          child: ListView.builder(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            itemCount: entries.length,
+            itemBuilder: (context, index) {
+              final (item, entry) = entries[index];
+              final remaining = Duration(milliseconds: entry.remainingMs);
+              return Padding(
+                padding: const EdgeInsetsDirectional.only(end: 12),
+                child: GestureDetector(
+                  onTap: () => play(index),
+                  onLongPress: () => _showTrackActions(context, ref, s, item),
+                  child: SizedBox(
+                    width: 184,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Stack(
+                          children: [
+                            _VideoThumb(item: item, width: 184),
+                            PositionedDirectional(
+                              start: 0,
+                              end: 0,
+                              bottom: 0,
+                              child: ClipRRect(
+                                borderRadius: const BorderRadius.vertical(
+                                  bottom: Radius.circular(14),
+                                ),
+                                child: LinearProgressIndicator(
+                                  value: entry.fraction,
+                                  minHeight: 4,
+                                  backgroundColor: Colors.white24,
+                                  valueColor:
+                                      const AlwaysStoppedAnimation<Color>(
+                                        Color(0xFFFF453A),
+                                      ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 7),
+                        Text(
+                          item.name,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            height: 1.3,
+                          ),
+                        ),
+                        Text(
+                          s.t(
+                            'متبقي ${formatDuration(remaining)}',
+                            '${formatDuration(remaining)} left',
+                          ),
+                          style: TextStyle(fontSize: 12, color: context.fg54),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 /// جسم الأقسام: في تاب الفيديو صف «مقاطع فيديو قصيرة» أفقي وبعده
 /// «مقاطع فيديو» قائمة مسطّحة بصور كبيرة؛ وفي تاب المزيكا قائمة
 /// صوت مسطّحة. عرض المجلدات متاح دايماً من الشرائح فوق.
@@ -4682,6 +4921,8 @@ class _MediaSectionsBody extends ConsumerWidget {
 
         return CustomScrollView(
           slivers: [
+            if (isVideoTab && showShorts)
+              const SliverToBoxAdapter(child: _ContinueWatchingRow()),
             if (shorts.isNotEmpty) ...[
               SliverToBoxAdapter(
                 child: sectionHeader(
@@ -4787,6 +5028,29 @@ class _MediaSectionsBody extends ConsumerWidget {
   }
 }
 
+/// شارة ✓ خضرا للفيديو اللي اتشاف (٩٥٪+ أو تعليم يدوي).
+class _WatchedBadge extends ConsumerWidget {
+  const _WatchedBadge({required this.item});
+  final MediaItem item;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    if (!item.isVideo) return const SizedBox.shrink();
+    final watched = ref.watch(
+      progressProvider.select((p) => p[favKey(item)]?.watched ?? false),
+    );
+    if (!watched) return const SizedBox.shrink();
+    return Container(
+      padding: const EdgeInsets.all(3),
+      decoration: const BoxDecoration(
+        color: Color(0xFF30D158),
+        shape: BoxShape.circle,
+      ),
+      child: const Icon(Icons.check_rounded, size: 14, color: Colors.white),
+    );
+  }
+}
+
 /// بلاطة شبكة: صورة كبيرة وشارة مدة وعنوان وقائمة إجراءات.
 class _GridTile extends ConsumerWidget {
   const _GridTile({super.key, required this.item, required this.onTap});
@@ -4830,6 +5094,11 @@ class _GridTile extends ConsumerWidget {
                         size: 30,
                       ),
                     ),
+                  PositionedDirectional(
+                    top: 6,
+                    start: 6,
+                    child: _WatchedBadge(item: item),
+                  ),
                   PositionedDirectional(
                     top: 2,
                     end: 2,
@@ -4904,7 +5173,16 @@ class _VideoRow extends ConsumerWidget {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _VideoThumb(item: item, width: 132),
+          Stack(
+            children: [
+              _VideoThumb(item: item, width: 132),
+              PositionedDirectional(
+                top: 6,
+                start: 6,
+                child: _WatchedBadge(item: item),
+              ),
+            ],
+          ),
           const SizedBox(width: 14),
           Expanded(
             child: Column(

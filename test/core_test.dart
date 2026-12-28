@@ -685,4 +685,159 @@ void main() {
       );
     });
   });
+
+  group('v1.2.0 continue watching / watched / countdown / gestures', () {
+    MediaItem vid(String name, {String folder = 'Anime'}) => MediaItem(
+      path: '/lib/$folder/$name',
+      folder: folder,
+      modified: DateTime(2026),
+      size: 1,
+      isVideo: true,
+      durationMs: 24 * 60 * 1000,
+    );
+
+    ProgressEntry entry(
+      MediaItem i, {
+      required int posMin,
+      int durMin = 24,
+      bool watched = false,
+      DateTime? at,
+    }) => ProgressEntry(
+      key: favKey(i),
+      path: i.path,
+      positionMs: posMin * 60 * 1000,
+      durationMs: durMin * 60 * 1000,
+      updatedAt: at ?? DateTime(2026),
+      watched: watched,
+    );
+
+    test('continue eligibility: 30s floor, 95% ceiling, watched out', () {
+      final ep = vid('ep1.mkv');
+      // 0 min in: not started.
+      expect(isContinueEligible(entry(ep, posMin: 0)), isFalse);
+      // Half way: eligible, resumes there.
+      final half = entry(ep, posMin: 12);
+      expect(isContinueEligible(half), isTrue);
+      expect(half.fraction, 0.5);
+      expect(resumePositionFor(half), const Duration(minutes: 12));
+      // 23/24 = 95.8%: watched territory, drops out, no resume.
+      final done = entry(ep, posMin: 23);
+      expect(isWatchedAt(done.positionMs, done.durationMs), isTrue);
+      expect(isContinueEligible(done), isFalse);
+      expect(resumePositionFor(done), Duration.zero);
+      // Manually watched mid-episode: out.
+      expect(isContinueEligible(entry(ep, posMin: 12, watched: true)), isFalse);
+      // Unknown duration: never eligible.
+      expect(
+        isContinueEligible(
+          ProgressEntry(
+            key: 'k',
+            path: '/x',
+            positionMs: 60000,
+            durationMs: 0,
+            updatedAt: DateTime(2026),
+          ),
+        ),
+        isFalse,
+      );
+    });
+
+    test('continue row: video only, newest first, matched to library', () {
+      final a = vid('a.mkv');
+      final b = vid('b.mkv');
+      final song = MediaItem(
+        path: '/lib/M/s.mp3',
+        folder: 'M',
+        modified: DateTime(2026),
+        size: 1,
+        isVideo: false,
+      );
+      final progress = {
+        favKey(a): entry(a, posMin: 5, at: DateTime(2026, 1, 1)),
+        favKey(b): entry(b, posMin: 6, at: DateTime(2026, 1, 2)),
+        favKey(song): entry(song, posMin: 2, durMin: 4),
+      };
+      final rows = continueWatchingItems([a, b, song], progress);
+      expect(rows.map((r) => r.$1.name), ['b', 'a']);
+      final withAudio = continueWatchingItems(
+        [a, b, song],
+        progress,
+        includeAudio: true,
+      );
+      expect(withAudio.length, 3);
+    });
+
+    test('progress notifier records, marks watched at 95%, restarts', () {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final notifier = container.read(progressProvider.notifier);
+      final ep = vid('ep2.mkv');
+      notifier.record(
+        ep,
+        const Duration(minutes: 10),
+        const Duration(minutes: 24),
+      );
+      expect(notifier.isWatched(ep), isFalse);
+      expect(
+        isContinueEligible(container.read(progressProvider)[favKey(ep)]!),
+        isTrue,
+      );
+      notifier.record(
+        ep,
+        const Duration(minutes: 23, seconds: 30),
+        const Duration(minutes: 24),
+      );
+      expect(notifier.isWatched(ep), isTrue);
+      notifier.restart(ep);
+      final e = container.read(progressProvider)[favKey(ep)]!;
+      expect(e.positionMs, 0);
+      // Restart clears position; watched flag survives until unmarked.
+      notifier.setWatched(ep, false);
+      expect(notifier.isWatched(ep), isFalse);
+      expect(unwatchedCount([ep], container.read(progressProvider)), 1);
+    });
+
+    test('autoplay countdown shows only in last 5s with a next item', () {
+      bool show({
+        bool enabled = true,
+        bool isVideo = true,
+        bool hasNext = true,
+        bool repeat = false,
+        int posSec = 1437,
+        int durSec = 1440,
+        bool cancelled = false,
+      }) => shouldShowAutoplayCountdown(
+        enabled: enabled,
+        isVideo: isVideo,
+        hasNext: hasNext,
+        repeatActive: repeat,
+        position: Duration(seconds: posSec),
+        duration: Duration(seconds: durSec),
+        cancelled: cancelled,
+      );
+      expect(show(), isTrue); // 3s left
+      expect(show(posSec: 1435), isTrue); // exactly 5s left
+      expect(show(posSec: 1434), isFalse); // 6s left: too early
+      expect(show(posSec: 1440), isFalse); // already ended
+      expect(show(enabled: false), isFalse);
+      expect(show(isVideo: false), isFalse);
+      expect(show(hasNext: false), isFalse);
+      expect(show(repeat: true), isFalse);
+      expect(show(cancelled: true), isFalse);
+      expect(show(durSec: 0, posSec: 0), isFalse);
+    });
+
+    test('gesture seek/level math is bounded and directional', () {
+      // Full-width drag = 90s, half width = 45s, sign follows direction.
+      expect(gestureSeekDelta(400, 400), const Duration(seconds: 90));
+      expect(gestureSeekDelta(-200, 400), const Duration(seconds: -45));
+      expect(gestureSeekDelta(9999, 400), const Duration(seconds: 90));
+      expect(gestureSeekDelta(10, 0), Duration.zero);
+      // Drag up increases, down decreases, clamped 0..1.
+      expect(gestureLevel(0.5, -400, 800), 1.0);
+      expect(gestureLevel(0.5, 200, 800), 0.25);
+      expect(gestureLevel(0.5, 9999, 800), 0.0);
+      expect(gestureLevel(0.5, 10, 0), 0.5);
+    });
+  });
 }

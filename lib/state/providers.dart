@@ -749,6 +749,312 @@ final playCountsProvider = Provider<Map<String, int>>((ref) {
   return {for (final e in ref.watch(historyProvider)) e.path: e.count};
 });
 
+// ───────────────── تقدم المشاهدة / أكمل المشاهدة / اتشاف ─────────────────
+
+/// تقدم تشغيل ملف واحد: الموضع والمدة وآخر تحديث وحالة «اتشاف».
+/// المفتاح نفس مفتاح المفضلة الثابت (device: + المسار لملفات الجهاز،
+/// فولدر/اسم لملفات التطبيق) عشان الحالة تفضل صح بعد التحديثات.
+class ProgressEntry {
+  const ProgressEntry({
+    required this.key,
+    required this.path,
+    required this.positionMs,
+    required this.durationMs,
+    required this.updatedAt,
+    this.watched = false,
+  });
+  final String key;
+  final String path;
+  final int positionMs;
+  final int durationMs;
+  final DateTime updatedAt;
+  final bool watched;
+
+  double get fraction =>
+      durationMs > 0 ? (positionMs / durationMs).clamp(0.0, 1.0) : 0;
+  int get remainingMs => durationMs > positionMs ? durationMs - positionMs : 0;
+
+  ProgressEntry copyWith({
+    int? positionMs,
+    int? durationMs,
+    DateTime? updatedAt,
+    bool? watched,
+  }) => ProgressEntry(
+    key: key,
+    path: path,
+    positionMs: positionMs ?? this.positionMs,
+    durationMs: durationMs ?? this.durationMs,
+    updatedAt: updatedAt ?? this.updatedAt,
+    watched: watched ?? this.watched,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'path': path,
+    'pos': positionMs,
+    'dur': durationMs,
+    'at': updatedAt.millisecondsSinceEpoch,
+    'watched': watched,
+  };
+
+  static ProgressEntry? fromJson(String key, Object? v) {
+    if (v is! Map) return null;
+    return ProgressEntry(
+      key: key,
+      path: v['path'] as String? ?? '',
+      positionMs: (v['pos'] as num?)?.toInt() ?? 0,
+      durationMs: (v['dur'] as num?)?.toInt() ?? 0,
+      updatedAt: DateTime.fromMillisecondsSinceEpoch(
+        (v['at'] as num?)?.toInt() ?? 0,
+      ),
+      watched: v['watched'] == true,
+    );
+  }
+}
+
+/// حد «اتشاف»: ٩٥٪ أو أكتر من المدة.
+const double kWatchedFraction = 0.95;
+
+/// أقل موضع يخلي الملف يظهر في «أكمل المشاهدة» (٣٠ ثانية).
+const int kContinueMinPositionMs = 30 * 1000;
+
+bool isWatchedAt(int positionMs, int durationMs) =>
+    durationMs > 0 && positionMs / durationMs >= kWatchedFraction;
+
+/// مؤهل لصف «أكمل المشاهدة»: بدأ فعلاً (٣٠ ثانية+) ولسه ما خلّصش
+/// (أقل من ٩٥٪) ومش متعلم اتشاف.
+bool isContinueEligible(ProgressEntry e) =>
+    !e.watched &&
+    e.durationMs > 0 &&
+    e.positionMs >= kContinueMinPositionMs &&
+    !isWatchedAt(e.positionMs, e.durationMs);
+
+/// موضع الاستئناف لملف: الموضع المحفوظ لو مؤهل، وإلا صفر (من الأول).
+Duration resumePositionFor(ProgressEntry? e) =>
+    e != null && isContinueEligible(e)
+    ? Duration(milliseconds: e.positionMs)
+    : Duration.zero;
+
+class ProgressNotifier extends Notifier<Map<String, ProgressEntry>> {
+  @override
+  Map<String, ProgressEntry> build() {
+    _load();
+    return const {};
+  }
+
+  Future<File> _file() async => _prefFile('progress.json');
+
+  Future<void> _load() async {
+    try {
+      final f = await _file();
+      if (!await f.exists()) return;
+      final map = jsonDecode(await f.readAsString()) as Map<String, dynamic>;
+      final loaded = <String, ProgressEntry>{};
+      map.forEach((k, v) {
+        final e = ProgressEntry.fromJson(k, v);
+        if (e != null) loaded[k] = e;
+      });
+      // اللي اتسجل قبل ما التحميل يخلص أحدث وبيكسب.
+      state = {...loaded, ...state};
+    } catch (_) {}
+  }
+
+  Timer? _saveTimer;
+  void _save({bool immediate = false}) {
+    _saveTimer?.cancel();
+    if (immediate) {
+      _write();
+    } else {
+      // كتابة مكتومة: التقدم بيتسجل كل ثواني، فالقرص بيتلحق مرة
+      // واحدة بعد ما الحركة تهدا بدل كتابة مع كل نبضة.
+      _saveTimer = Timer(const Duration(seconds: 2), _write);
+    }
+  }
+
+  Future<void> _write() async {
+    try {
+      await (await _file()).writeAsString(
+        jsonEncode({for (final e in state.entries) e.key: e.value.toJson()}),
+      );
+    } catch (_) {}
+  }
+
+  /// تسجيل تقدم تشغيل (من المشغّل، مكتوم الكتابة). عند ٩٥٪ الملف
+  /// بيبقى «اتشاف» وبيخرج من «أكمل المشاهدة».
+  void record(MediaItem item, Duration position, Duration duration) {
+    final durMs = duration.inMilliseconds > 0
+        ? duration.inMilliseconds
+        : (item.durationMs ?? 0);
+    if (durMs <= 0) return;
+    final key = favKey(item);
+    final prev = state[key];
+    final posMs = position.inMilliseconds.clamp(0, durMs);
+    final watched = (prev?.watched ?? false) || isWatchedAt(posMs, durMs);
+    // من غير تغيير حقيقي (نفس الثانية) ما نعيدش بناء الواجهة.
+    if (prev != null &&
+        (prev.positionMs - posMs).abs() < 1000 &&
+        prev.watched == watched &&
+        prev.durationMs == durMs) {
+      return;
+    }
+    state = {
+      ...state,
+      key: ProgressEntry(
+        key: key,
+        path: item.path,
+        positionMs: posMs,
+        durationMs: durMs,
+        updatedAt: DateTime.now(),
+        watched: watched,
+      ),
+    };
+    _save();
+  }
+
+  void setWatched(MediaItem item, bool watched) {
+    final key = favKey(item);
+    final prev = state[key];
+    state = {
+      ...state,
+      key: ProgressEntry(
+        key: key,
+        path: item.path,
+        positionMs: watched
+            ? (prev?.durationMs ?? item.durationMs ?? prev?.positionMs ?? 0)
+            : 0,
+        durationMs: prev?.durationMs ?? item.durationMs ?? 0,
+        updatedAt: DateTime.now(),
+        watched: watched,
+      ),
+    };
+    _save(immediate: true);
+  }
+
+  /// شيل من «أكمل المشاهدة» من غير ما يبقى اتشاف (الموضع بيتصفّر).
+  void removeFromContinue(MediaItem item) {
+    final key = favKey(item);
+    final prev = state[key];
+    if (prev == null) return;
+    state = {
+      ...state,
+      key: prev.copyWith(positionMs: 0, updatedAt: DateTime.now()),
+    };
+    _save(immediate: true);
+  }
+
+  void restart(MediaItem item) => removeFromContinue(item);
+
+  bool isWatched(MediaItem item) => state[favKey(item)]?.watched ?? false;
+  ProgressEntry? entryFor(MediaItem item) => state[favKey(item)];
+}
+
+final progressProvider =
+    NotifierProvider<ProgressNotifier, Map<String, ProgressEntry>>(
+      ProgressNotifier.new,
+    );
+
+/// عناصر «أكمل المشاهدة» اللي لسه موجودة، الأحدث تحديثاً الأول.
+/// فيديو بس افتراضياً؛ الصوت بيظهر لو [includeAudio].
+List<(MediaItem, ProgressEntry)> continueWatchingItems(
+  List<MediaItem> all,
+  Map<String, ProgressEntry> progress, {
+  bool includeAudio = false,
+}) {
+  final out = <(MediaItem, ProgressEntry)>[];
+  for (final item in all) {
+    if (!item.isVideo && !includeAudio) continue;
+    final e = progress[favKey(item)];
+    if (e != null && isContinueEligible(e)) out.add((item, e));
+  }
+  out.sort((a, b) => b.$2.updatedAt.compareTo(a.$2.updatedAt));
+  return out;
+}
+
+final continueWatchingProvider = Provider<List<(MediaItem, ProgressEntry)>>((
+  ref,
+) {
+  final all = ref.watch(libraryProvider).value ?? const <MediaItem>[];
+  return continueWatchingItems(all, ref.watch(progressProvider));
+});
+
+/// عدد غير المشاهَد في مجموعة عناصر (لشارة الفولدرات).
+int unwatchedCount(
+  Iterable<MediaItem> items,
+  Map<String, ProgressEntry> progress,
+) => items
+    .where((i) => i.isVideo && !(progress[favKey(i)]?.watched ?? false))
+    .length;
+
+// ───────────────── إعدادات التشغيل (عدّاد التالي / إيماءات) ─────────────────
+
+/// مفتاح إعداد بوليني محفوظ في ملف نصي صغير، الافتراضي شغّال.
+class _BoolPrefNotifier extends Notifier<bool> {
+  _BoolPrefNotifier(this.fileName);
+  final String fileName;
+
+  @override
+  bool build() {
+    _load();
+    return true;
+  }
+
+  Future<void> _load() async {
+    try {
+      final f = await _prefFile(fileName);
+      if (await f.exists()) state = (await f.readAsString()).trim() != '0';
+    } catch (_) {}
+  }
+
+  Future<void> set(bool v) async {
+    state = v;
+    try {
+      await (await _prefFile(fileName)).writeAsString(v ? '1' : '0');
+    } catch (_) {}
+  }
+}
+
+/// تشغيل الحلقة اللي بعدها تلقائياً بعد عدّاد (فيديو بس).
+final autoplayNextProvider = NotifierProvider<_BoolPrefNotifier, bool>(
+  () => _BoolPrefNotifier('autoplay_next.txt'),
+);
+
+/// إيماءات المشغّل الكامل (سحب/ضغطتين/ضغطة مطولة).
+final playerGesturesProvider = NotifierProvider<_BoolPrefNotifier, bool>(
+  () => _BoolPrefNotifier('player_gestures.txt'),
+);
+
+/// حسابات الإيماءات النقية (قابلة للاختبار):
+/// سحب أفقي بعرض الشاشة كله = ±٩٠ ثانية كحد أقصى.
+Duration gestureSeekDelta(double dxPixels, double widthPixels) {
+  if (widthPixels <= 0) return Duration.zero;
+  final seconds = (dxPixels / widthPixels * 90).clamp(-90.0, 90.0);
+  return Duration(milliseconds: (seconds * 1000).round());
+}
+
+/// سحب رأسي: قيمة جديدة ٠..١ من قيمة بداية وحركة رأسية (فوق = زيادة).
+double gestureLevel(double start, double dyPixels, double heightPixels) {
+  if (heightPixels <= 0) return start.clamp(0.0, 1.0);
+  return (start - dyPixels / heightPixels).clamp(0.0, 1.0);
+}
+
+/// هل يظهر عدّاد الحلقة اللي بعدها دلوقتي؟ آخر ٥ ثواني، فيديو،
+/// في عنصر تالي، والإعداد شغّال، ومفيش تكرار (التكرار بيكسب).
+bool shouldShowAutoplayCountdown({
+  required bool enabled,
+  required bool isVideo,
+  required bool hasNext,
+  required bool repeatActive,
+  required Duration position,
+  required Duration duration,
+  required bool cancelled,
+}) {
+  if (!enabled || !isVideo || !hasNext || repeatActive || cancelled) {
+    return false;
+  }
+  if (duration <= Duration.zero) return false;
+  final remaining = duration - position;
+  return remaining > Duration.zero && remaining <= const Duration(seconds: 5);
+}
+
 // ───────────────────── وضع عرض المكتبة ─────────────────────
 
 /// الكل (أقسام: قصيرة + قائمة) / المجلدات / قائمة مسطّحة.
@@ -889,21 +1195,62 @@ class PlayerController {
     video = VideoController(player);
     // بنحفظ مكان التشغيل عشان نكمّل منه بعد ما التطبيق يتقفل
     player.stream.playlist.listen((pl) {
+      // العنصر اللي خلّص/اتبدّل: سجّل تقدمه النهائي قبل ما ننساه.
+      final prev = _progressItem;
+      if (prev != null && _progressPos > Duration.zero) {
+        onProgress?.call(prev, _progressPos, _progressDur);
+      }
+      // إلغاء عدّاد الحلقة اللي بعدها: لو mpv تقدّم لوحده رغم
+      // الإلغاء، ارجع للحلقة اللي كانت شغّالة واقف عند آخرها.
+      final hold = _autoplayHoldKey;
+      if (hold != null) {
+        final cur0 = itemFor(pl);
+        if (cur0 != null && _key(cur0) != hold) {
+          _autoplayHoldKey = null;
+          final idx = queueEntries.indexWhere((t) => _key(t) == hold);
+          if (idx >= 0) {
+            unawaited(() async {
+              await player.jump(idx);
+              await player.pause();
+              final dur = player.state.duration;
+              if (dur > const Duration(seconds: 2)) {
+                await player.seek(dur - const Duration(seconds: 1));
+              }
+            }());
+          }
+        }
+      }
       saveState();
       final cur = itemFor(pl);
+      _progressItem = cur;
+      _progressPos = Duration.zero;
+      _progressDur = player.state.duration;
       if (cur != null && cur.path != _lastHistoryPath) {
         _lastHistoryPath = cur.path;
         onTrackStarted?.call(cur);
       }
     });
+    player.stream.position.listen((pos) {
+      _progressPos = pos;
+      final dur = player.state.duration;
+      if (dur > Duration.zero) _progressDur = dur;
+    });
+    player.stream.completed.listen((done) {
+      final cur = _progressItem ?? itemFor(player.state.playlist);
+      if (done && cur != null && _progressDur > Duration.zero) {
+        // خلّص للآخر: اتشاف (٩٥٪+) وبرّه «أكمل المشاهدة».
+        onProgress?.call(cur, _progressDur, _progressDur);
+      }
+    });
     player.stream.playing.listen((playing) {
       saveState();
+      _recordProgress();
       _ticker?.cancel();
       if (playing) {
-        _ticker = Timer.periodic(
-          const Duration(seconds: 4),
-          (_) => saveState(),
-        );
+        _ticker = Timer.periodic(const Duration(seconds: 4), (_) {
+          saveState();
+          _recordProgress();
+        });
       }
     });
   }
@@ -912,9 +1259,48 @@ class PlayerController {
   String? _lastKey;
   String? _lastHistoryPath;
 
+  /// آخر عنصر وموضعه ومدته (لتسجيل التقدم عند التبديل/الإيقاف).
+  MediaItem? _progressItem;
+  Duration _progressPos = Duration.zero;
+  Duration _progressDur = Duration.zero;
+
+  /// مفتاح حلقة أُلغي عدّاد «التالي» بتاعها: التقدّم التلقائي ممنوع.
+  String? _autoplayHoldKey;
+
   /// بيتنادى لما تراك جديد يبدأ (لسجل «اللي اتشغّل مؤخراً»).
   void Function(MediaItem item)? onTrackStarted;
+
+  /// تسجيل تقدم المشاهدة (أكمل المشاهدة / اتشاف).
+  void Function(MediaItem item, Duration position, Duration duration)?
+  onProgress;
+
+  /// موضع استئناف محفوظ لعنصر (صفر = من الأول).
+  Duration Function(MediaItem item)? resumeLookup;
+
   bool _restored = false;
+
+  void _recordProgress() {
+    final cur = itemFor(player.state.playlist) ?? _progressItem;
+    if (cur == null) return;
+    final pos = player.state.position;
+    final dur = player.state.duration;
+    if (pos > Duration.zero && dur > Duration.zero) {
+      onProgress?.call(cur, pos, dur);
+    }
+  }
+
+  /// إلغاء تشغيل الحلقة اللي بعدها للعنصر الحالي (من عدّاد الواجهة).
+  void cancelAutoplayNext() {
+    final cur = itemFor(player.state.playlist);
+    if (cur != null) _autoplayHoldKey = _key(cur);
+  }
+
+  /// هل في عنصر تالي فعلي في قائمة التشغيل؟
+  bool get hasNextInQueue =>
+      currentQueueIndex >= 0 && currentQueueIndex < queueEntries.length - 1;
+
+  MediaItem? get nextInQueue =>
+      hasNextInQueue ? queueEntries[currentQueueIndex + 1] : null;
 
   /// مفتاح ثابت للأغنية: مسار التطبيق على iOS بيتغيّر مع كل تثبيت، فبنستخدم
   /// الفولدر + اسم الملف بدل المسار الكامل.
@@ -997,6 +1383,33 @@ class PlayerController {
     await player.open(
       Playlist([for (final i in items) Media(i.path)], index: index),
     );
+    // استئناف من الموضع المحفوظ لو الملف في «أكمل المشاهدة».
+    final target = items[index];
+    final resume = resumeLookup?.call(target) ?? Duration.zero;
+    if (resume > Duration.zero) {
+      try {
+        if (player.state.duration == Duration.zero) {
+          await player.stream.duration
+              .firstWhere((d) => d > Duration.zero)
+              .timeout(const Duration(seconds: 6));
+        }
+        final now = itemFor(player.state.playlist);
+        if (now != null && now.path == target.path) {
+          await player.seek(resume);
+        }
+      } catch (_) {}
+    }
+  }
+
+  /// تشغيل من الأول صراحة (من قائمة «أكمل المشاهدة»: ابدأ من جديد).
+  Future<void> playQueueFromStart(List<MediaItem> items, int index) async {
+    final saved = resumeLookup;
+    resumeLookup = null;
+    try {
+      await playQueue(items, index);
+    } finally {
+      resumeLookup = saved;
+    }
   }
 
   /// ترتيب قائمة التشغيل الفعلي عند المشغّل (بيشمل تأثير الـ shuffle)،
@@ -1183,6 +1596,10 @@ class PlayerController {
 final playerProvider = Provider<PlayerController>((ref) {
   final c = PlayerController();
   c.onTrackStarted = (item) => ref.read(historyProvider.notifier).record(item);
+  c.onProgress = (item, pos, dur) =>
+      ref.read(progressProvider.notifier).record(item, pos, dur);
+  c.resumeLookup = (item) =>
+      resumePositionFor(ref.read(progressProvider)[favKey(item)]);
   ref.onDispose(c.dispose);
   return c;
 });
