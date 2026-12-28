@@ -2,6 +2,8 @@ package dev.ahmed.shaghal
 
 import android.Manifest
 import android.content.Intent
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -14,6 +16,7 @@ import androidx.documentfile.provider.DocumentFile
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.Executors
@@ -25,6 +28,10 @@ import java.util.concurrent.Executors
  *    queue in [pendingSharedUrls] and are handed to Dart through the
  *    native channel (consumePendingSharedUrls on start, onSharedUrls
  *    pushes while running);
+ *  - video thumbnails (videoThumbnail): a JPEG frame via
+ *    MediaMetadataRetriever, replacing the unmaintained
+ *    video_thumbnail plugin whose build.gradle calls jcenter()
+ *    (removed in Gradle 9, so it cannot build on this toolchain);
  *  - SAF folder import (importTree): walk a user-picked document tree
  *    and copy matching media files into the library, preserving the
  *    folder structure — Android scoped storage gives no real path for
@@ -124,6 +131,27 @@ class MainActivity : AudioServiceActivity() {
                         }
                         result.success(null)
                     }
+                    "videoThumbnail" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        val maxWidth = call.argument<Int>("maxWidth") ?: 360
+                        val quality = call.argument<Int>("quality") ?: 75
+                        val timeMs = call.argument<Int>("timeMs") ?: 1000
+                        // Frame extraction is IO/CPU work: never on the UI thread.
+                        ioExecutor.execute {
+                            try {
+                                val bytes = videoThumbnail(
+                                    path, maxWidth, quality, timeMs,
+                                )
+                                runOnUiThread { result.success(bytes) }
+                            } catch (e: Exception) {
+                                runOnUiThread {
+                                    result.error(
+                                        "thumbnail-failed", e.message, null
+                                    )
+                                }
+                            }
+                        }
+                    }
                     "importTree" -> {
                         val uri = call.argument<String>("uri") ?: ""
                         val destParent = call.argument<String>("destParent") ?: ""
@@ -208,6 +236,56 @@ class MainActivity : AudioServiceActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    /**
+     * Extracts one video frame as JPEG bytes, scaled down to at most
+     * [maxWidth] px wide (aspect preserved, never upscaled). Returns
+     * null when the file has no decodable frame (unsupported codec /
+     * container) so Dart keeps its gradient-placeholder fallback;
+     * throws only for unreadable input, surfaced as a typed
+     * "thumbnail-failed" channel error. Runs on [ioExecutor].
+     */
+    private fun videoThumbnail(
+        path: String,
+        maxWidth: Int,
+        quality: Int,
+        timeMs: Int,
+    ): ByteArray? {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(path)
+            val timeUs = timeMs.coerceAtLeast(0) * 1000L
+            var frame = retriever.getFrameAtTime(
+                timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+            ) ?: retriever.getFrameAtTime(
+                0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+            ) ?: return null
+            val bound = maxWidth.coerceIn(16, 1920)
+            if (frame.width > bound) {
+                val scaledHeight =
+                    (frame.height.toLong() * bound / frame.width)
+                        .toInt().coerceAtLeast(1)
+                val scaled = Bitmap.createScaledBitmap(
+                    frame, bound, scaledHeight, true,
+                )
+                if (scaled !== frame) {
+                    frame.recycle()
+                    frame = scaled
+                }
+            }
+            val out = ByteArrayOutputStream()
+            val ok = frame.compress(
+                Bitmap.CompressFormat.JPEG, quality.coerceIn(1, 100), out,
+            )
+            frame.recycle()
+            return if (ok && out.size() > 0) out.toByteArray() else null
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     /**

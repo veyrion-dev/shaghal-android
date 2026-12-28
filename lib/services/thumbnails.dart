@@ -5,9 +5,9 @@ import 'dart:io';
 
 import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
-import 'package:video_thumbnail/video_thumbnail.dart';
 
 import '../core/media_formats.dart';
 
@@ -25,16 +25,23 @@ Future<Uint8List?> _extractAudioCover(String path) async {
   }
 }
 
-Future<Uint8List?> _videoFrame(String path) async {
+/// قناة الأندرويد الأصلية (MainActivity) — نفس قناة الروابط المشتركة.
+/// الصور المصغّرة للفيديو بتتولّد هناك بـMediaMetadataRetriever بدل
+/// حزمة video_thumbnail غير المُصانة (build.gradle بتاعها بينده
+/// jcenter() اللي اتشالت من Gradle 9 فمش بتتبني أصلًا).
+const _nativeChannel = MethodChannel('dev.ahmed.shaghal/native');
+
+/// إطار JPEG من الفيديو، أو null لو الصيغة مش مدعومة على الجهاز
+/// (mkv/avi/webm حسب كودك الجهاز) — وساعتها بنعرض البديل المتدرّج.
+@visibleForTesting
+Future<Uint8List?> videoFrame(String path) async {
   try {
-    // AVFoundation على iOS بيدعم mp4/mov/m4v؛ mkv/avi/webm بترجع null ونعرض بديل.
-    return await VideoThumbnail.thumbnailData(
-      video: path,
-      imageFormat: ImageFormat.JPEG,
-      maxWidth: 360,
-      quality: 75,
-      timeMs: 1000,
-    );
+    return await _nativeChannel.invokeMethod<Uint8List>('videoThumbnail', {
+      'path': path,
+      'maxWidth': 360,
+      'quality': 75,
+      'timeMs': 1000,
+    });
   } catch (_) {
     return null;
   }
@@ -100,7 +107,7 @@ class Thumbnails {
       return await _pool.run(() async {
         final isVideo = MediaFormats.isVideo(path) ?? false;
         final bytes = isVideo
-            ? await _videoFrame(path)
+            ? await videoFrame(path)
             : await compute(_extractAudioCover, path);
         if (bytes == null || bytes.isEmpty) {
           none.createSync();

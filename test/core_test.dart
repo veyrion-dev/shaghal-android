@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:shaghal/core/media_formats.dart';
@@ -7,9 +8,12 @@ import 'package:shaghal/models/convert_item.dart';
 import 'package:shaghal/models/download_item.dart';
 import 'package:shaghal/models/media_item.dart';
 import 'package:shaghal/services/library_scanner.dart';
+import 'package:shaghal/services/thumbnails.dart';
 import 'package:shaghal/state/providers.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   group('MediaFormats', () {
     test('recognizes the headline audio formats incl. opus/flac', () {
       for (final ext in ['opus', 'flac', 'ogg', 'mp3', 'm4a', 'wav', 'aac']) {
@@ -235,6 +239,46 @@ void main() {
       );
       expect(item.name, 'My Song');
       expect(item.ext, 'OPUS');
+    });
+  });
+
+  group('video thumbnail native channel', () {
+    const channel = MethodChannel('dev.ahmed.shaghal/native');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+    tearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    test(
+      'asks MainActivity for a bounded JPEG frame and returns bytes',
+      () async {
+        MethodCall? seen;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          seen = call;
+          return Uint8List.fromList([0xFF, 0xD8, 0xFF]);
+        });
+        final bytes = await videoFrame('/lib/Artist/clip.mkv');
+        expect(bytes, [0xFF, 0xD8, 0xFF]);
+        expect(seen?.method, 'videoThumbnail');
+        expect(seen?.arguments, {
+          'path': '/lib/Artist/clip.mkv',
+          'maxWidth': 360,
+          'quality': 75,
+          'timeMs': 1000,
+        });
+      },
+    );
+
+    test('native failure falls back to null (gradient placeholder)', () async {
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        throw PlatformException(code: 'thumbnail-failed');
+      });
+      expect(await videoFrame('/lib/Artist/clip.mkv'), isNull);
+    });
+
+    test('no decodable frame (null from native) stays null', () async {
+      messenger.setMockMethodCallHandler(channel, (call) async => null);
+      expect(await videoFrame('/lib/Artist/clip.avi'), isNull);
     });
   });
 }
